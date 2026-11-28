@@ -44,7 +44,7 @@ def test_worker_receipt_requires_correct_cuda_and_probabilities():
 def test_task_requests_only_the_measured_gpu_profile():
     config = held_cuda.task_config(IMAGE, 'k8s/context')
     assert config['resources'] == {'infra': 'k8s/context', 'accelerators': 'RTX3060:1',
-                                   'cpus': 8, 'memory': 16, 'use_spot': False,
+                                   'cpus': 2, 'memory': 16, 'use_spot': False,
                                    'image_id': 'docker:' + IMAGE}
     spec = config['config']['kubernetes']['pod_config']['spec']
     assert spec['automountServiceAccountToken'] is False
@@ -81,5 +81,8 @@ def test_capacity_requires_host_resources_as_well_as_gpu_slot(monkeypatch):
     deadline = time.monotonic() + 10
     with pytest.raises(RuntimeError, match='No RTX 3060 capacity'):
         held_cuda.verify_capacity(sky, 'k8s', deadline)
-    node.cpu_free, node.memory_free_gb = 9, 20
+    node.cpu_free, node.memory_free_gb = 2, 14.8
+    with pytest.raises(RuntimeError, match='No RTX 3060 capacity'):
+        held_cuda.verify_capacity(sky, 'k8s', deadline)
+    node.memory_free_gb = 15
     held_cuda.verify_capacity(sky, 'k8s', deadline)

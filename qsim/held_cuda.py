@@ -19,7 +19,7 @@ from .qsim_cuda_canary import GIB, fixture
 HEX = r"[0-9a-f]{64}"
 IMAGE = r"[^\s@]+@sha256:" + HEX
 TERMINAL = {"SUCCEEDED", "FAILED", "CANCELLED"}
-PROFILE = {"accelerators": "RTX3060:1", "cpus": 8, "memory_gb": 16,
+PROFILE = {"accelerators": "RTX3060:1", "cpus": 2, "memory_gb": 16,
            "ephemeral_storage_gb": 30, "use_spot": False}
 
 
@@ -130,10 +130,15 @@ def verify_capacity(sky, infra, deadline):
     if wait_request(sky, request, deadline) != "SUCCEEDED":
         raise RuntimeError("SkyPilot resource inventory unavailable")
     nodes = sky.get(request).node_info_dict.values()
+    # The inventory reports GiB; the Kubernetes request is decimal GB.
+    memory_gib = PROFILE["memory_gb"] * 10**9 / GIB
     if not any(node.is_ready and not node.is_cordoned and node.accelerator_type == "RTX3060"
                and node.free.get("accelerators_available", 0) >= 1
-               and node.cpu_free >= 8 and node.memory_free_gb >= 16 for node in nodes):
-        raise RuntimeError("No RTX 3060 capacity with eight CPU cores and 16 GB host memory")
+               and (node.cpu_free or 0) >= PROFILE["cpus"]
+               and (node.memory_free_gb or 0) >= memory_gib for node in nodes):
+        raise RuntimeError(
+            f'No RTX 3060 capacity with {PROFILE["cpus"]} CPUs and {PROFILE["memory_gb"]} GB host memory'
+        )
 
 
 def persist(path, record):
@@ -231,8 +236,8 @@ def execute(sky, sha, owner, image, native_sha, catalog_sha):
             placed = handle.launched_resources
             if (handle.launched_nodes != 1 or placed.extract_docker_image() != image
                     or placed.accelerators != {"RTX3060": 1}
-                    or float(str(placed.cpus).rstrip("+")) < 8
-                    or float(str(placed.memory).rstrip("+")) < 16):
+                    or float(str(placed.cpus).rstrip("+")) < PROFILE["cpus"]
+                    or float(str(placed.memory).rstrip("+")) < PROFILE["memory_gb"]):
                 raise ValueError("Native canary placement profile mismatch")
             record["placed"] = {"accelerators": placed.accelerators, "nodes": handle.launched_nodes,
                                 "cpus": float(str(placed.cpus).rstrip("+")),
