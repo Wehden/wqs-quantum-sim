@@ -228,8 +228,7 @@ Before the merge, read the live Laminar placement dashboard, the current
 cluster workload policy, and SkyPilot's capacity inventory. Set
 `WQS_GPU_PREFLIGHT` to the observation as
 `unix_seconds:catalog_sha256:policy_commit_sha`. The runner validates its
-age before the hold and before the GPU launch. The controller also checks
-live SkyPilot host and accelerator capacity immediately before scheduling.
+age before the hold and before the GPU launch. SkyPilot handles placement.
 Refresh the observation before merging if CI may outlast the two-hour window.
 
 The deployer verifies the fresh backup, establishes the held smoke identity,
@@ -238,7 +237,9 @@ release SHA, image digest, fixture digest, and native module hash before
 submitting the fixed GPU job. It reuses a verified receipt for the same
 context and refuses a second launch after an uncertain attempt. The
 26-qubit job requests one RTX 3060, two vCPUs, 16 GB of host RAM and 30 GB
-of ephemeral storage. The CUDA simulation uses one host thread. The verifier
+of ephemeral storage. The CUDA simulation uses one host thread. The worker
+runs on the assigned device. Peak NVML telemetry reports total device usage,
+including neighboring jobs. The verifier
 compares its NPZ against the archived CPU reference. The release requires
 native SkyPilot success and confirmed retirement before running the existing
 CPU suite and reopening admission.
