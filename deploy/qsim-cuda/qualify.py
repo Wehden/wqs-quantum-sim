@@ -92,7 +92,7 @@ def main():
     if sys.argv[1:] == ["--held-release"]:
         cgroup = Path("/sys/fs/cgroup")
         quota, period = map(int, (cgroup / "cpu.max").read_text().split())
-        if quota < 8 * period or int((cgroup / "memory.max").read_text()) < 16_000_000_000:
+        if quota < 2 * period or int((cgroup / "memory.max").read_text()) < 16_000_000_000:
             raise RuntimeError("Assigned host CPU or memory limit does not meet the CUDA profile")
         with tempfile.TemporaryDirectory() as directory:
             solve("26q", "cuda", Path(directory), export=True)

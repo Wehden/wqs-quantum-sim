@@ -465,7 +465,7 @@ def verify_cuda_acceptance(receipt, sha, owner, image, native_sha):
             or not receipt.get('launch_request') or not receipt.get('down_request')
             or placed.get('nodes') != 1 or placed.get('accelerators') != {'RTX3060': 1}
             or any(type(placed.get(key)) not in (int, float) or not minimum <= placed[key] < float('inf')
-                   for key, minimum in (('cpus', 8), ('memory_gb', 16)))
+                   for key, minimum in (('cpus', 2), ('memory_gb', 16)))
             or context.get('sha') != sha or context.get('owner') != owner
             or context.get('worker_image') != image or context.get('native_sha256') != native_sha
             or result.get('native_sha256') != native_sha or result.get('native_module') != 'qsimcirq.qsim_cuda'

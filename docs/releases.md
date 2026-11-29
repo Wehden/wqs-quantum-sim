@@ -237,9 +237,11 @@ and invokes the protected controller command. The controller persists the
 release SHA, image digest, fixture digest, and native module hash before
 submitting the fixed GPU job. It reuses a verified receipt for the same
 context and refuses a second launch after an uncertain attempt. The
-26-qubit job runs on one RTX 3060 and compares its NPZ against the archived
-CPU reference. The verifier requires native SkyPilot success and confirmed
-retirement before running the existing CPU suite and reopening admission.
+26-qubit job requests one RTX 3060, two vCPUs, 16 GB of host RAM and 30 GB
+of ephemeral storage. The CUDA simulation uses one host thread. The verifier
+compares its NPZ against the archived CPU reference. The release requires
+native SkyPilot success and confirmed retirement before running the existing
+CPU suite and reopening admission.
 The exact-release receipt records both results. The GPU command has no
 client-facing submission route.
 
