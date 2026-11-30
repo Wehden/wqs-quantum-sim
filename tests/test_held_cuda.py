@@ -44,15 +44,37 @@ def test_worker_receipt_requires_correct_cuda_and_probabilities():
             held_cuda.verify_result(worker_output(change=change), NATIVE)
 
 
-def test_task_requests_only_the_measured_gpu_profile():
+def test_both_cuda_paths_submit_unordered_compatible_accelerators():
+    from copy import deepcopy
+    from types import SimpleNamespace
+
+    import sky
+
+    from tools.canary.qsim_api_timings import StageSky
+
     config = held_cuda.task_config(IMAGE, 'k8s/context')
-    assert config['resources'] == {'infra': 'k8s/context', 'accelerators': 'RTX3060:1',
-                                   'cpus': 2, 'memory': 16, 'use_spot': False,
-                                   'image_id': 'docker:' + IMAGE}
+    resources = config['resources']
+    assert {key: value for key, value in resources.items() if key != 'any_of'} == {
+        'infra': 'k8s/context', 'cpus': 2, 'memory': 16, 'use_spot': False,
+        'image_id': 'docker:' + IMAGE,
+    }
+    expected = {('V100', 1), ('RTX3060', 1), ('RTX5060TI', 1), ('RTX5080', 1)}
+    task = sky.Task.from_yaml_config(deepcopy(config))
+    assert isinstance(task.resources, set)
+    assert {next(iter(resource.accelerators.items())) for resource in task.resources} == expected
     spec = config['config']['kubernetes']['pod_config']['spec']
     assert spec['automountServiceAccountToken'] is False
     assert spec['containers'][0]['resources']['requests'] == {'ephemeral-storage': '30G'}
     assert 'nodeSelector' not in spec and '--held-release' in config['run']
+
+    passthrough = SimpleNamespace(Task=SimpleNamespace(from_yaml_config=lambda payload: payload))
+    staging = StageSky(passthrough, 'cuda').from_yaml_config(
+        {'resources': {'infra': 'k8s/context', 'cpus': 2, 'memory': 4, 'image_id': 'docker:' + IMAGE}}
+    )
+    assert staging['resources'] == resources
+    assert staging['config']['kubernetes']['pod_config']['spec']['containers'][0]['resources'] == (
+        spec['containers'][0]['resources']
+    )
     with pytest.raises(ValueError):
         held_cuda.task_config(IMAGE, 'runpod')
 
