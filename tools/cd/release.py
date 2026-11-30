@@ -459,11 +459,13 @@ def validate_cuda_preflight(value):
 def verify_cuda_acceptance(receipt, sha, owner, image, native_sha):
     context, result = receipt.get('context', {}), receipt.get('result', {})
     placed = receipt.get('placed', {})
+    accelerators = placed.get('accelerators')
     if (receipt.get('status') != 'verified' or receipt.get('native_status') != 'SUCCEEDED'
             or receipt.get('retired') is not True or receipt.get('cluster') != 'wqs-cuda-' + sha[:20]
             or type(receipt.get('native_job_id')) is not int or receipt['native_job_id'] < 1
             or not receipt.get('launch_request') or not receipt.get('down_request')
-            or placed.get('nodes') != 1 or placed.get('accelerators') != {'RTX3060': 1}
+            or placed.get('nodes') != 1 or not isinstance(accelerators, dict)
+            or len(accelerators) != 1 or next(iter(accelerators.values())) != 1
             or any(type(placed.get(key)) not in (int, float) or not minimum <= placed[key] < float('inf')
                    for key, minimum in (('cpus', 2), ('memory_gb', 16)))
             or context.get('sha') != sha or context.get('owner') != owner

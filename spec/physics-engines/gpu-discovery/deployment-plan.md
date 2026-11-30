@@ -12,7 +12,7 @@ The production canary should send only the dedicated release verifier's fixed fi
 | --- | --- | --- |
 | Discovery | Reuse the pinned wheel and add the 12 GiB fixture profile. Collect both same-worker comparisons with independent receipt capture. | Each case has 20 correct pairs, native CUDA identity, usable and sampled device memory, median and p90. The candidate meets the approved speed threshold with its paired confidence interval. The worker is absent after cleanup. |
 | Package | Build a separate CUDA worker image from pinned qsim source, CUDA toolkit, and runtime libraries. Reuse the existing QASM parser and probability artifact writer. Add an internal, immutable GPU execution profile and allow it only for the verifier's frozen circuit and output shape. | CPU worker, API and controller continue to pass existing CI. Hosted CI validates the new image’s source labels, native imports, dependency resolution, and artifact contents. A worker presented with a GPU profile rejects an image, backend, device or fixture mismatch. |
-| Stage | Publish the verified CI-built image by digest. Launch the exact image through SkyPilot on one RTX 3060, with two vCPUs, at least 16 GB RAM and 30 GB ephemeral storage. | SkyPilot placement on the requested RTX 3060, matching image and native module, and passing QASM/NPZ checks on the frozen cases. Record complete wall time, peak RSS and VRAM, timeout behavior, and confirmed cleanup. |
+| Stage | Publish the verified CI-built image by digest. Launch the exact image through SkyPilot with one image-compatible GPU, two vCPUs, 16 GB RAM and 30 GB ephemeral storage. | Recorded SkyPilot placement, matching image and native module, and passing QASM/NPZ checks on the frozen cases. Record complete wall time, peak RSS and VRAM, timeout behavior, and confirmed cleanup. |
 | Release canary | Extend the image build, archive validation and release verifier to recognize the separate GPU artifact and the fixed GPU acceptance cell. Pin the accepted image and resource profile in the persisted dispatch context. Allow one GPU canary job during the release hold for the configured smoke identity. | Exact-main artifact identity, fresh encrypted backup and readback, all existing CPU cases, and the new GPU case with its live native job identity and teardown evidence. Write the verified release record before reopening admission. [Release procedure](../../../docs/releases.md) |
 | Extend | Use the two-seed matrix to select which cells to repeat on the verified candidate image. Measure end-to-end latency with cold provisioning and with an already-ready worker. | Specify an operation and circuit envelope supported by end-to-end evidence before opening the new profile to public jobs. Record queue and scheduling behavior under one-worker capacity. |
 
@@ -20,7 +20,7 @@ The production canary should send only the dedicated release verifier's fixed fi
 
 **QSIM-CUDA-001 — Package and check the native CUDA worker.** Build a separate
 `worker-qsim-cuda` target from the same worker source and lock as the CPU
-target. Build the pinned qsim commit for SM 8.6 from the pinned CUDA 12.8.1
+target. Build the pinned qsim commit for SM 7.0, 8.6 and 12.0 with the pinned CUDA 12.8.1
 toolkit. Lock its build inputs. Keep the regular worker as the default build
 target. The private canary accepts two fixed probability cases and an 8-qubit
 bit-order control. Its host checks exercise the normal parser and NPZ writer.
@@ -30,7 +30,7 @@ modules and their required libraries.
 **QSIM-CUDA-002 — Qualify the candidate digest in isolation.** Save and hash
 the build artifact and record the commit and image ID. Publish the candidate to
 the approved private staging registry. Invoke that immutable digest through
-SkyPilot on one RTX 3060, with two vCPUs, 16 GB RAM and 30 GB ephemeral
+SkyPilot with one compatible GPU, two vCPUs, 16 GB RAM and 30 GB ephemeral
 storage. Use a wall-time bound for the experiment and verify teardown. Require SkyPilot placement on the requested accelerator and successful
 native CUDA execution. Match each NPZ against the same-image CPU
 result and an independent bit-order control. Retain device, native module,
@@ -69,12 +69,12 @@ screening thresholds and record any provisioning cost separately.
 Use the [timing driver](../../../tools/canary/qsim_api_timings.py) with an
 empty private state directory, the locked API and controller environments,
 the verified worker digests, and the CUDA module hash from the qualification
-receipt. Supply a preflight command that checks the current workload policy
-and scheduler capacity before each cold cohort. The driver accepts callbacks
+receipt. Review the live scheduling policy before submitting the workload.
+Supply a command to record placement and inventory observations before each
+cold cohort. SkyPilot decides whether it can place the request. The driver accepts callbacks
 from the private worker network and restricts client routes to its local
 address. The default timing matrix has three cold and ten ready samples per
 cell. Pass `--serial-queue-check` to record the separate queue trial.
-Check free host CPU and RAM alongside accelerator slots before placement.
 Retain any capacity failure and verify retirement before using `--cohort`
 to resume only a missing cohort. Record the actual order after a resume.
 Keep the JSON lines output and recheck the owned SkyPilot allocations after

@@ -19,7 +19,10 @@ from .qsim_cuda_canary import fixture
 HEX = r"[0-9a-f]{64}"
 IMAGE = r"[^\s@]+@sha256:" + HEX
 TERMINAL = {"SUCCEEDED", "FAILED", "CANCELLED"}
-PROFILE = {"accelerators": "RTX3060:1", "cpus": 2, "memory_gb": 16,
+# All compatible amd64 accelerator labels in the Laminar Kubernetes context.
+# The CI image contains native cubins for SM 7.0, 8.6 and 12.0.
+PROFILE = {"accelerators": ["V100", "RTX3060", "RTX5060TI", "RTX5080"],
+           "cpus": 2, "memory_gb": 16,
            "ephemeral_storage_gb": 30, "use_spot": False}
 
 
@@ -60,14 +63,19 @@ def verify_result(output, native_sha):
     return result
 
 
+def cuda_resources():
+    return {
+        "cpus": PROFILE["cpus"], "memory": PROFILE["memory_gb"], "use_spot": False,
+        "any_of": [{"accelerators": f"{gpu}:1"} for gpu in PROFILE["accelerators"]],
+    }
+
+
 def task_config(image, infra):
     if not re.fullmatch(r"k8s(?:/[A-Za-z0-9_.-]+)?", infra):
         raise ValueError("The CUDA canary requires Kubernetes through SkyPilot")
     return {
         "name": "wqs-held-cuda",
-        "resources": {"accelerators": PROFILE["accelerators"], "cpus": PROFILE["cpus"],
-                      "memory": PROFILE["memory_gb"], "use_spot": False,
-                      "infra": infra, "image_id": "docker:" + image},
+        "resources": {**cuda_resources(), "infra": infra, "image_id": "docker:" + image},
         "config": {"kubernetes": {"set_pod_resource_limits": True, "provision_timeout": 240,
             "pod_config": {"spec": {"automountServiceAccountToken": False, "containers": [
                 {"name": "ray-node", "imagePullPolicy": "IfNotPresent",
@@ -212,8 +220,9 @@ def execute(sky, sha, owner, image, native_sha, catalog_sha):
                 raise ValueError("Native canary allocation unavailable")
             handle = matches[0]["handle"]
             placed = handle.launched_resources
+            accelerators = placed.accelerators or {}
             if (handle.launched_nodes != 1 or placed.extract_docker_image() != image
-                    or placed.accelerators != {"RTX3060": 1}
+                    or len(accelerators) != 1 or next(iter(accelerators.values())) != 1
                     or float(str(placed.cpus).rstrip("+")) < PROFILE["cpus"]
                     or float(str(placed.memory).rstrip("+")) < PROFILE["memory_gb"]):
                 raise ValueError("Native canary placement profile mismatch")

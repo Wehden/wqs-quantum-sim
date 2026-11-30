@@ -236,9 +236,11 @@ and invokes the protected controller command. The controller persists the
 release SHA, image digest, fixture digest, and native module hash before
 submitting the fixed GPU job. It reuses a verified receipt for the same
 context and refuses a second launch after an uncertain attempt. The
-26-qubit job requests one RTX 3060, two vCPUs, 16 GB of host RAM and 30 GB
-of ephemeral storage. The CUDA simulation uses one host thread. The worker
-runs on the assigned device. Peak NVML telemetry reports total device usage,
+26-qubit job requests one accelerator, two vCPUs, 16 GB of host RAM and
+30 GB of ephemeral storage. The linux/amd64 CUDA image includes native code
+for SM 7.0, 8.6 and 12.0. The request offers V100, RTX 3060, RTX 5060 Ti and
+RTX 5080 to SkyPilot as unordered alternatives. The CUDA simulation uses
+one host thread on the device SkyPilot assigns. Peak NVML telemetry reports total device usage,
 including neighboring jobs. The verifier
 compares its NPZ against the archived CPU reference. The release requires
 native SkyPilot success and confirmed retirement before running the existing

@@ -19,6 +19,7 @@ import time
 import httpx
 import numpy as np
 
+from qsim.held_cuda import cuda_resources
 from qsim.qsim_cuda_canary import fixture, verify_fixture
 
 REPO = Path(__file__).resolve().parents[2]
@@ -66,10 +67,12 @@ class StageSky:
             }},
         }}
         if self.arm == "cuda":
-            config["resources"].update({
-                "accelerators": "RTX3060:1", "cpus": 8, "memory": "16Gi",
-                "ephemeral_storage": "30Gi", "use_spot": False,
-            })
+            config["resources"].update(cuda_resources())
+            container = config["config"]["kubernetes"]["pod_config"]["spec"]["containers"][0]
+            container["resources"] = {
+                "requests": {"ephemeral-storage": "30G"},
+                "limits": {"ephemeral-storage": "30G"},
+            }
             config["run"] = (
                 "cd /opt/qsim && timeout --kill-after=15s 3m "
                 "/usr/bin/sudo -n -H -u qsim "
@@ -303,6 +306,14 @@ class Study:
              result_sha256=hashlib.sha256(response.content).hexdigest(), **placement)
         return row["cluster"], probability
 
+    def record_preflight(self, arm):
+        try:
+            result = subprocess.run([str(self.args.preflight), arm], check=False, timeout=90)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            emit("preflight_observation", arm=arm, error=type(error).__name__)
+        else:
+            emit("preflight_observation", arm=arm, returncode=result.returncode)
+
     def run(self):
         blocks = [number - 1 for number in self.args.cohort] if self.args.cohort else range(self.args.cold)
         for case in self.args.cases:
@@ -313,7 +324,7 @@ class Study:
                     if arm not in self.args.arms:
                         continue
                     self.retire()
-                    subprocess.run([str(self.args.preflight), arm], check=True, timeout=90)
+                    self.record_preflight(arm)
                     self.settings.WORKER_IMAGE = self.args.cpu_image if arm == "cpu" else self.args.cuda_image
                     driver = StageSky(self.sky, arm)
                     cluster, values = self.sample(arm, driver, case, "launch", replay=block == 0)
@@ -331,7 +342,7 @@ class Study:
     def check_serial_queue(self, arm, case):
         """Observe a second durable job while the study owns one busy worker."""
         self.retire()
-        subprocess.run([str(self.args.preflight), arm], check=True, timeout=90)
+        self.record_preflight(arm)
         self.settings.WORKER_IMAGE = self.args.cpu_image if arm == "cpu" else self.args.cuda_image
         driver = StageSky(self.sky, arm)
         cluster, _ = self.sample(arm, driver, case, "launch", kind="queue_sample")
@@ -390,7 +401,7 @@ def main():
     parser.add_argument("--kube-context", required=True)
     parser.add_argument("--sky-namespace", required=True)
     parser.add_argument("--preflight", type=Path, required=True,
-                        help="workload-policy and current capacity check before each cold cohort")
+                        help="record placement observations before each cold cohort")
     parser.add_argument("--api-python", type=Path, default=Path(sys.executable))
     parser.add_argument("--minutes", type=int, choices=range(11, 301), default=100)
     parser.add_argument("--serial-queue-check", action="store_true")

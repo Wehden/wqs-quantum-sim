@@ -53,7 +53,7 @@ CMD ["sleep", "infinity"]
 FROM nvidia/cuda:12.8.1-devel-ubuntu22.04@sha256:6617a625f4090c76c545a0e7d63f2e441718ef9af7f4efe7dd1242a29e289fd7 AS qsim-cuda-toolkit
 FROM python:3.12-bookworm@sha256:dbbe4ceb97851e2e5fa83798b239811f871cb743b259ba3563737349f6bcfaa0 AS qsim-cuda-build
 COPY --from=qsim-cuda-toolkit /usr/local/cuda-12.8 /usr/local/cuda-12.8
-ENV PATH="/usr/local/cuda-12.8/bin:$PATH" CUDAARCHS=86 CMAKE_BUILD_PARALLEL_LEVEL=2 CPATH=/usr/local/include/python3.12
+ENV PATH="/usr/local/cuda-12.8/bin:$PATH" CUDAARCHS="70-real;86-real;120-real" CMAKE_BUILD_PARALLEL_LEVEL=2 CPATH=/usr/local/include/python3.12
 RUN apt-get update && apt-get install -y --no-install-recommends git g++ make && rm -rf /var/lib/apt/lists/*
 COPY deploy/qsim-cuda/build.lock /build/requirements.lock
 RUN python -m pip install --no-cache-dir --only-binary=:all: --require-hashes -r /build/requirements.lock
@@ -64,7 +64,8 @@ RUN git init /build/qsim \
 RUN printf 'find_package(pybind11 2.13.6 EXACT CONFIG REQUIRED)\n' > /build/qsim/pybind_interface/GetPybind11.cmake
 RUN --network=none python -m pip wheel --no-build-isolation --no-deps --no-index -w /wheels /build/qsim \
     && python -m zipfile -e /wheels/qsimcirq-0.22.1-*.whl /tmp/qsim-wheel \
-    && cuobjdump --list-elf /tmp/qsim-wheel/qsimcirq/qsim_cuda*.so | grep -q 'sm_86'
+    && targets="$(cuobjdump --list-elf /tmp/qsim-wheel/qsimcirq/qsim_cuda*.so)" \
+    && for sm in 70 86 120; do printf '%s\n' "$targets" | grep -q "sm_${sm}\b" || exit 1; done
 
 FROM worker-base AS worker-qsim-cuda
 LABEL org.opencontainers.image.qsim-source=8d7150a7f796e8f7ebbf7587e67e80ed2674a5d0
