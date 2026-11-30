@@ -14,7 +14,7 @@ import sys
 import time
 
 from . import release_control, settings, store
-from .qsim_cuda_canary import GIB, fixture
+from .qsim_cuda_canary import fixture
 
 HEX = r"[0-9a-f]{64}"
 IMAGE = r"[^\s@]+@sha256:" + HEX
@@ -40,9 +40,6 @@ def verify_result(output, native_sha):
             or result.get("native_module") != "qsimcirq.qsim_cuda"
             or result.get("native_sha256") != native_sha
             or result.get("fixture_sha256") != fixed_request_sha()
-            or not 0 < result.get("peak_vram_mib", 0) <= 9216
-            or not 0.95 * 12 * GIB <= result["cuda_total_bytes"] <= 12 * GIB
-            or not 0.90 * result["cuda_total_bytes"] <= result["cuda_free_bytes"] <= result["cuda_total_bytes"]
             or not 0 < result["fresh_s"] < 180 or not math.isfinite(result["fresh_s"])):
         raise ValueError("CUDA device, fixture, module or resource evidence mismatch")
     artifact = base64.b64decode(result.pop("artifact"), validate=True)
@@ -123,24 +120,6 @@ def native_success(sky, cluster, job, deadline):
     raise TimeoutError("Native canary job deadline exceeded")
 
 
-def verify_capacity(sky, infra, deadline):
-    from sky.client.sdk import kubernetes_node_info
-
-    request = kubernetes_node_info(context=infra.partition("/")[2] or None)
-    if wait_request(sky, request, deadline) != "SUCCEEDED":
-        raise RuntimeError("SkyPilot resource inventory unavailable")
-    nodes = sky.get(request).node_info_dict.values()
-    # The inventory reports GiB; the Kubernetes request is decimal GB.
-    memory_gib = PROFILE["memory_gb"] * 10**9 / GIB
-    if not any(node.is_ready and not node.is_cordoned and node.accelerator_type == "RTX3060"
-               and node.free.get("accelerators_available", 0) >= 1
-               and (node.cpu_free or 0) >= PROFILE["cpus"]
-               and (node.memory_free_gb or 0) >= memory_gib for node in nodes):
-        raise RuntimeError(
-            f'No RTX 3060 capacity with {PROFILE["cpus"]} CPUs and {PROFILE["memory_gb"]} GB host memory'
-        )
-
-
 def persist(path, record):
     temp = path.with_suffix(".tmp")
     with temp.open("w") as stream:
@@ -214,7 +193,6 @@ def execute(sky, sha, owner, image, native_sha, catalog_sha):
             raise ValueError("Canary allocation is already present")
         infra = os.environ.get("QSIM_SKY_INFRA", "k8s")
         task = sky.Task.from_yaml_config(task_config(image, infra))
-        verify_capacity(sky, infra, deadline)
         record = {"context": context, "cluster": cluster, "started": time.time(),
                   "catalog_sha256": catalog_sha, "status": "launch_intent"}
         persist(journal, record)

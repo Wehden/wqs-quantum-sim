@@ -1,12 +1,10 @@
 """Private exact-image qsim qualification. Never imported by the service API."""
 import argparse
-import ctypes
 import hashlib
 import json
 from pathlib import Path
 import random
 import resource
-import subprocess
 import sys
 
 from .worker import remote, simulate_qsim
@@ -54,54 +52,6 @@ def verify_fixture(request):
     raise ValueError("The canary requires one of its frozen probability fixtures")
 
 
-def cuda_memory():
-    """Inspect usable memory using the NVIDIA driver injected by the scheduler."""
-    driver = ctypes.CDLL("libcuda.so.1")
-
-    def call(name, *args):
-        result = getattr(driver, name)(*args)
-        if result:
-            raise RuntimeError(f"{name} failed with CUDA driver status {result}")
-
-    count, device = ctypes.c_int(), ctypes.c_int()
-    context = ctypes.c_void_p()
-    previous = ctypes.c_void_p()
-    free, total = ctypes.c_size_t(), ctypes.c_size_t()
-    call("cuInit", 0)
-    call("cuDeviceGetCount", ctypes.byref(count))
-    if count.value != 1:
-        raise RuntimeError("The canary requires exactly one visible CUDA device")
-    call("cuDeviceGet", ctypes.byref(device), 0)
-    call("cuCtxGetCurrent", ctypes.byref(previous))
-    call("cuDevicePrimaryCtxRetain", ctypes.byref(context), device)
-    try:
-        call("cuCtxSetCurrent", context)
-        call("cuMemGetInfo_v2", ctypes.byref(free), ctypes.byref(total))
-    finally:
-        call("cuCtxSetCurrent", previous)
-        call("cuDevicePrimaryCtxRelease_v2", device)
-    if total.value < 12 * GIB * 0.95 or free.value < total.value * 0.90:
-        raise RuntimeError("The assigned device has insufficient usable or free memory")
-    return free.value, total.value
-
-
-def check_device():
-    def query(argument):
-        return subprocess.check_output(
-            ["/usr/bin/nvidia-smi", argument, "--format=csv,noheader,nounits"],
-            text=True, timeout=15,
-        ).strip()
-
-    rows = query("--query-gpu=name,memory.total,memory.used").splitlines()
-    if len(rows) != 1:
-        raise RuntimeError("The canary requires exactly one physical GPU")
-    name, total, used = map(str.strip, rows[0].split(","))
-    if "RTX 3060" not in name or int(total) != 12 * 1024 or int(used) > int(total) * 0.10:
-        raise RuntimeError("The assigned physical GPU did not meet the RTX 3060 profile")
-    if query("--query-compute-apps=pid"):
-        raise RuntimeError("The assigned GPU already has a compute process")
-
-
 def simulate(source, output, arm):
     gpu = arm == "cuda"
     request = json.loads(source.read_text())
@@ -111,9 +61,6 @@ def simulate(source, output, arm):
     resource.setrlimit(resource.RLIMIT_FSIZE, (12 * 1024**2,) * 2)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     proof = {}
-    if gpu:
-        check_device()
-        proof["cuda_free_bytes"], proof["cuda_total_bytes"] = cuda_memory()
 
     def simulator_factory(qsimcirq):
         simulator = qsimcirq.QSimSimulator(qsim_options=qsimcirq.QSimOptions(

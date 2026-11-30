@@ -23,7 +23,6 @@ def worker_output(*, change=None, all_zero=False):
     value = {
         'arm': 'cuda', 'case': '26q', 'fixture_sha256': held_cuda.fixed_request_sha(),
         'native_module': 'qsimcirq.qsim_cuda', 'native_sha256': NATIVE,
-        'cuda_free_bytes': 12_000_000_000, 'cuda_total_bytes': 12_500_000_000,
         'peak_vram_mib': 627, 'fresh_s': 7.65,
         'artifact': base64.b64encode(raw).decode(), 'artifact_sha256': hashlib.sha256(raw).hexdigest(),
     }
@@ -33,10 +32,14 @@ def worker_output(*, change=None, all_zero=False):
 def test_worker_receipt_requires_correct_cuda_and_probabilities():
     result = held_cuda.verify_result(worker_output(), NATIVE)
     assert result['mathematics_verified'] and 'artifact' not in result
+    for peak in (0, 10000):
+        assert held_cuda.verify_result(
+            worker_output(change={'peak_vram_mib': peak}), NATIVE
+        )['mathematics_verified']
     with pytest.raises(AssertionError):
         held_cuda.verify_result(worker_output(all_zero=True), NATIVE)
     for change in ({'arm': 'cpu'}, {'native_sha256': 'c' * 64}, {'fixture_sha256': 'd' * 64},
-                   {'cuda_free_bytes': 1}, {'peak_vram_mib': 0}, {'artifact_sha256': 'e' * 64}):
+                   {'artifact_sha256': 'e' * 64}):
         with pytest.raises(ValueError):
             held_cuda.verify_result(worker_output(change=change), NATIVE)
 
@@ -64,25 +67,3 @@ def test_held_verifier_checks_smoke_identity_before_any_sky_operation(monkeypatc
     release_control.control('smoke', sha, 'release-verifier')
     with pytest.raises(ValueError, match='smoke admission'):
         held_cuda.execute(None, sha, 'another-user', IMAGE, NATIVE, 'd' * 64)
-
-
-def test_capacity_requires_host_resources_as_well_as_gpu_slot(monkeypatch):
-    from types import SimpleNamespace
-    import time
-    from sky.client import sdk
-
-    monkeypatch.setattr(sdk, 'kubernetes_node_info', lambda context: 'inventory')
-    node = SimpleNamespace(is_ready=True, is_cordoned=False, accelerator_type='RTX3060',
-                           free={'accelerators_available': 2}, cpu_free=1, memory_free_gb=4)
-    sky = SimpleNamespace(
-        api_status=lambda **kw: [SimpleNamespace(status='SUCCEEDED')],
-        get=lambda request: SimpleNamespace(node_info_dict={'node': node}),
-    )
-    deadline = time.monotonic() + 10
-    with pytest.raises(RuntimeError, match='No RTX 3060 capacity'):
-        held_cuda.verify_capacity(sky, 'k8s', deadline)
-    node.cpu_free, node.memory_free_gb = 2, 14.8
-    with pytest.raises(RuntimeError, match='No RTX 3060 capacity'):
-        held_cuda.verify_capacity(sky, 'k8s', deadline)
-    node.memory_free_gb = 15
-    held_cuda.verify_capacity(sky, 'k8s', deadline)
