@@ -240,8 +240,10 @@ context and refuses a second launch after an uncertain attempt. The
 30 GB of ephemeral storage. The linux/amd64 CUDA image includes native code
 for SM 7.0, 8.6 and 12.0. The request offers V100, RTX 3060, RTX 5060 Ti and
 RTX 5080 to SkyPilot as unordered alternatives. The CUDA simulation uses
-one host thread on the device SkyPilot assigns. Peak NVML telemetry reports total device usage,
-including neighboring jobs. The verifier
+one host thread on the device SkyPilot assigns. The receipt reports
+`peak_cuda_allocated_bytes`, the peak live device allocations in the
+canary process. The field is null when the trace is unavailable or
+incomplete. It is diagnostic and excludes driver context overhead. The verifier
 compares its NPZ against the archived CPU reference. The release requires
 native SkyPilot success and confirmed retirement before running the existing
 CPU suite and reopening admission.

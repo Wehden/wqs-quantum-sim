@@ -36,6 +36,25 @@ def test_canary_rejects_mismatched_work_before_driver_or_limits(tmp_path, monkey
         canary.simulate(source, tmp_path / "result.json", "cuda")
 
 
+def test_cuda_memory_peak_uses_live_allocations_in_timestamp_order():
+    event = canary.AllocationEvent
+    assert canary.peak_allocated_bytes([
+        event(5, 10, 0, 1, 1),
+        event(3, 10, 700, 2, 0),
+        event(1, 10, 400, 1, 0),
+        event(2, 20, 300, 1, 0),
+        event(4, 20, 0, 1, 1),
+        event(6, 10, 900, 1, 0),
+    ]) == 1600
+
+
+def test_missing_or_incomplete_cuda_memory_trace_is_unknown():
+    event = canary.AllocationEvent
+    for events in ([], [event(1, 10, 0, 1, 1)], [event(0, 10, 400, 1, 0)]):
+        assert canary.peak_allocated_bytes(events) is None
+    assert canary.finish_vram_trace(None) is None
+
+
 def test_timing_dispatch_defers_second_job_while_worker_is_occupied():
     request = json.dumps(canary.fixture("24q"))
     row = {"cleaned": 0, "status": "QUEUED", "cluster": None, "request": request}
