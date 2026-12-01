@@ -11,6 +11,7 @@ import sys
 from .worker import remote, simulate_qsim
 
 GIB = 1024**3
+VRAM_TRACE_LIBRARY = "/opt/qsim/vram/wqs_vram.so"
 CASES = {"bit-order": (8, 0), "24q": (24, 20), "26q": (26, 60)}
 
 
@@ -82,7 +83,7 @@ def peak_allocated_bytes(events):
 
 def start_vram_trace():
     try:
-        trace = ctypes.CDLL("/opt/qsim/vram/wqs_vram.so")
+        trace = ctypes.CDLL(VRAM_TRACE_LIBRARY)
     except OSError:
         return None
     trace.wqs_vram_start.argtypes = []

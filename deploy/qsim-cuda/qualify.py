@@ -1,5 +1,6 @@
 """Run the fixed matrix from the actual candidate image in a SkyPilot job."""
 import base64
+import ctypes
 import hashlib
 import io
 import json
@@ -12,7 +13,7 @@ import time
 
 import numpy as np
 
-from qsim.qsim_cuda_canary import CASES, fixture
+from qsim.qsim_cuda_canary import CASES, VRAM_TRACE_LIBRARY, fixture
 
 
 def solve(case, arm, directory, *, export=False):
@@ -73,6 +74,7 @@ def main():
     if sys.argv[1:] == ["--check-package"]:
         import qsimcirq
 
+        ctypes.CDLL(VRAM_TRACE_LIBRARY)
         if qsimcirq.qsim_gpu.__name__ != "qsimcirq.qsim_cuda" or qsimcirq.qsim_custatevec is not None:
             raise RuntimeError("Unexpected native CUDA backend")
         with tempfile.TemporaryDirectory() as directory:

@@ -78,6 +78,7 @@ FROM worker-base AS worker-qsim-cuda
 LABEL org.opencontainers.image.qsim-source=8d7150a7f796e8f7ebbf7587e67e80ed2674a5d0
 COPY qsim/qsim_cuda_canary.py /opt/qsim/qsim/
 COPY --from=qsim-cuda-build /vram /opt/qsim/vram
+COPY --from=qsim-cuda-toolkit /usr/share/doc/cuda-cupti-12-8/copyright /opt/qsim/vram/CUPTI-copyright
 COPY deploy/qsim-cuda/qualify.py /opt/qsim/
 RUN --mount=type=bind,from=qsim-cuda-build,source=/wheels,target=/wheels,readonly \
     uv pip install --python /opt/qsim-venv/bin/python --no-index --no-deps --reinstall /wheels/qsimcirq-0.22.1-*.whl \
