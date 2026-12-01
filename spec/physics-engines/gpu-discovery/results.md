@@ -360,6 +360,50 @@ case as the fixed release-verifier candidate and the 24-qubit case as a
 control. The next gate is the live held-release check for the promoted CI
 artifact. [Deployment plan](deployment-plan.md#canary-tasks-and-evidence)
 
+## Internal native CUDA sampling screen
+
+The owner-approved 2026-12-01 screen stopped at the first failed sampling
+control. Exact-image CPU preparation passed 22 fresh children across all
+11 planned pairs in the CPU-only check. The preparation exercised the
+production sampling worker and compared its artifacts with the screen
+wrapper. All five local 26-qubit CPU wrapper runs passed, with 8.214 s
+median fresh-child latency and 8.320 s empirical p90. The internal run
+produced zero qualified CPU/CUDA pairs.
+[Sampling amendment](sampling-amendment.md)
+
+After checking the live placement catalog and policy, the screen asked
+SkyPilot for two vCPUs, 16 GB of host RAM, 30 GB of ephemeral storage, and one
+compatible internal GPU. The request offered V100, RTX 3060, RTX 5060 Ti,
+and RTX 5080. SkyPilot selected the accelerator for each attempt. The plan
+called for one allocation. Correcting three launcher setup failures took
+four serial allocations in total, with one allocation active at a time.
+All four were retired within the original 60-minute window.
+
+| Attempt | SkyPilot assignment | Observed result |
+| --- | --- | --- |
+| 1 | RTX 3060 | The private launcher could not read its script. |
+| 2 | RTX 3060 | The launcher lacked the `PYTHONPATH` entry needed to import `qsim`. |
+| 3 | V100 | The first control stopped at subprocess startup. Setting a readable working directory in the private launcher cleared that startup failure on the next attempt. |
+| 4 | V100 | The Case 2 CUDA child started and returned a generic, sanitized worker error before producing valid output. The underlying cause remains unknown. |
+
+| Frozen case | Qualified CPU/CUDA pairs | Disposition |
+| --- | ---: | --- |
+| 2, QASM2 deterministic control, 8 qubits, 256 shots | 0 of 1 | CUDA child failed. The pair was excluded. |
+| 3, QASM3 GHZ control, 8 qubits, 4,096 shots | 0 of 5 | Unreached after the Case 2 failure. |
+| 9, QASM3 random sampling, 26 qubits, depth 20, 4,096 shots | 0 of 5 | Unreached after the Case 2 failure. |
+
+Operator receipts confirm retirement of all four allocations. The screen
+incurred zero cloud spend. It establishes no CUDA sampling latency,
+crossover, or attributable VRAM peak. Keep CPU for terminal sampling.
+The random 24-qubit 256-shot cell and the wider random sampling cells,
+including the 28-qubit 4,096-shot cell, remain open.
+
+The original probability probe, recipe, and manifest remain reproducible
+from commit `58f6f1300bc86d3b282a1e6b444a864d20042cf1` under
+`tests/fixtures/physics/gpu-qsim/`. The current fixture adds redacted failure
+diagnostics after the screen. Those changes have offline test coverage and
+were added after the V100 attempt.
+
 ## Remaining GPU measurements
 
 The frozen 28-qubit, depth-60 qsim circuit completed one local CPU reference

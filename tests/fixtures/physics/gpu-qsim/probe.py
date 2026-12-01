@@ -1,14 +1,24 @@
-"""Fixed qsim discovery. Only the disposable importer permits widths over 26."""
+"""Private worker-path qsim sampling screen."""
 import argparse
+import base64
+import ctypes
+from collections import Counter
+import importlib.metadata
+import importlib.util
+import io
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import random
 import resource
+import signal
+import statistics
 import subprocess
 import sys
-import tempfile
+from unittest.mock import patch
+import zipfile
 import time
 
 FIXTURES = Path(__file__).with_name('cases.json')
@@ -16,6 +26,8 @@ GIB = 1024**3
 
 
 def request_for(index, trial):
+    from qsim.models import Submission
+
     fixtures = json.loads(FIXTURES.read_text())
     fmt, width, depth, operation, shots, kind = fixtures['screen'][index]
     rng = random.Random(fixtures['circuit_seed'] + width + depth)
@@ -42,205 +54,543 @@ def request_for(index, trial):
                 gates.append(f'cx q[{q}],q[{q+1}];')
     if shots:
         gates.append('measure q -> c;' if fmt == 'qasm2' else 'c = measure q;')
-    order = 'little' if fmt == 'qasm3' else 'big'
-    indices = [0, (1 << width)-1, (1 << (width-1)) | (1 << (width-4))]
-    while len(indices) < fixtures['bitstring_count']:
-        value = rng.randrange(1 << width)
-        if value not in indices:
-            indices.append(value)
-    bitstrings = [format(i, f'0{width}b') for i in indices]
-    if order == 'little':
-        bitstrings = [s[::-1] for s in bitstrings]
-    return dict(engine='qsim', input_format=fmt, operation=operation, shots=shots if shots else 1,
-                circuit=header+''.join(gates), seed=fixtures['measurement_seed']+trial,
-                bit_order=order, bitstrings=bitstrings), indices
+    if operation != 'sample' or width > 26:
+        raise ValueError('case outside the sampling screen')
+    return Submission(
+        engine='qsim', input_format=fmt, operation=operation, shots=shots,
+        circuit=header + ''.join(gates), seed=fixtures['measurement_seed'] + 100 * index + trial,
+    ).model_dump()
+
+
+CPU_MODULES = {'qsimcirq.qsim_basic', 'qsimcirq.qsim_sse', 'qsimcirq.qsim_avx2', 'qsimcirq.qsim_avx512'}
+CUDA_MODULE = 'qsimcirq.qsim_cuda'
+MAX_FILE = 12 * 1024**2
+
+
+def verify_simulator(simulator, arm):
+    gpu = arm == 'cuda'
+    expected = {'f': 2, 't': 1 if gpu else 2, 'g': gpu, 'gmode': 0}
+    options = {key: simulator.qsim_options.get(key) for key in expected}
+    if options != expected:
+        raise ValueError('simulator_options')
+    native = simulator._sim_module
+    if native.__name__ not in ({CUDA_MODULE} if gpu else CPU_MODULES):
+        raise ValueError('native_backend')
+    return dict(options=options, native_module=native.__name__,
+                native_sha256=hashlib.sha256(Path(native.__file__).read_bytes()).hexdigest())
 
 
 def child(args):
-    start = time.monotonic()
-    resource.setrlimit(resource.RLIMIT_AS, (args.as_gib*GIB,)*2)
-    resource.setrlimit(resource.RLIMIT_FSIZE, (12*1024**2,)*2)
-    import numpy as np
-    import qsimcirq
-    import cirq
-    from qsim.qasm_adapter import prepare, final_memory
+    limit = (3 if args.child == 'production' else 12) * GIB
+    resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+    resource.setrlimit(resource.RLIMIT_FSIZE, (MAX_FILE,) * 2)
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    source, output = args.child_dir / 'request.json', args.child_dir / 'result.json'
+    proof = dict(pid=os.getpid(), arm=args.child, address_limit_bytes=limit,
+                 file_limit_bytes=resource.getrlimit(resource.RLIMIT_FSIZE)[0],
+                 request_sha256=hashlib.sha256(source.read_bytes()).hexdigest())
+    gpu = args.child == 'cuda'
+    try:
+        if gpu and args.replay:
+            from cupti import cupti
 
-    fmt, width, depth, operation, shots, kind = json.loads(FIXTURES.read_text())['screen'][args.child]
-    state_bytes = 8 * 2**width
-    assert 2*state_bytes + GIB <= args.ram_gib*GIB*.75
-    gpu = args.arm != 'cpu'
-    cp = None
-    if gpu:
-        import cupy as cp
-        assert cp.cuda.runtime.getDeviceCount() == 1
-        cp.cuda.runtime.free(0)
-        free, total = cp.cuda.runtime.memGetInfo()
-        # The worker verifies physical VRAM with NVML. CUDA can reserve a
-        # larger fraction of the smaller card before reporting usable memory.
-        usable_fraction = .95 if args.vram_gib == 12 else .98
-        assert total >= args.vram_gib*GIB*usable_fraction and free >= total*.90, (
-            f"CUDA reports {free / 2**20:.0f} MiB free of {total / 2**20:.0f} MiB usable"
-        )
-        assert 2*state_bytes + GIB <= total*.75
-    imported = time.monotonic()
-    request, indices = request_for(args.child, args.trial)
-    circuit, metadata = prepare(request)
-    simulator = qsimcirq.QSimSimulator(seed=request['seed'], qsim_options=qsimcirq.QSimOptions(
-        cpu_threads=args.threads, use_gpu=gpu, gpu_mode=1 if args.arm == 'custatevec' else 0,
-        max_fused_gate_size=4))
-    native = simulator._sim_module
-    if gpu:
-        expected = 'qsimcirq.qsim_cuda' if args.arm == 'cuda' else 'qsimcirq.qsim_custatevec'
-        assert native.__name__ == expected, native.__name__
-        used_before = total - cp.cuda.runtime.memGetInfo()[0]
-    prepared = time.monotonic()
-    if shots:
-        result = simulator.run(circuit, repetitions=shots)
+            kernels = []
+            kind = cupti.ActivityKind.CONCURRENT_KERNEL
+
+            def completed(activities):
+                for activity in activities:
+                    if activity.kind == kind and 'SampleKernel' in activity.name:
+                        kernels.append(dict(name=activity.name, device=activity.device_id,
+                                            context=activity.context_id, stream=activity.stream_id,
+                                            start=activity.start,
+                                            end=activity.end))
+
+            cupti.activity_register_callbacks(lambda: (8 * 1024**2, 0), completed)
+            cupti.activity_enable(kind)
+        elif gpu:
+            from qsim.qsim_cuda_canary import finish_vram_trace, start_vram_trace
+
+            trace = start_vram_trace()
+            proof['allocation_trace'] = dict(kind='CUPTI_MEMORY2', enabled=trace is not None,
+                                             coverage='process CUDA device and array allocations')
+            if trace is None:
+                raise ValueError('missing_process_proof')
+
+        if gpu:
+            from cuda.bindings import driver
+
+            def checked(response):
+                if int(response[0]):
+                    proof['cuda_status'] = int(response[0])
+                    raise ValueError('unsupported_runtime')
+                return response[1:]
+
+            checked(driver.cuInit(0))
+            if checked(driver.cuDeviceGetCount()) != (1,):
+                raise ValueError('unsupported_runtime')
+            device, = checked(driver.cuDeviceGet(0))
+            name, = checked(driver.cuDeviceGetName(128, device))
+            uuid, = checked(driver.cuDeviceGetUuid(device))
+            total, = checked(driver.cuDeviceTotalMem(device))
+            driver_version, = checked(driver.cuDriverGetVersion())
+            major, = checked(driver.cuDeviceGetAttribute(
+                driver.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, device))
+            minor, = checked(driver.cuDeviceGetAttribute(
+                driver.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, device))
+            proof['device'] = dict(name=name.rstrip(b'\x00').decode(), ordinal=0,
+                                   uuid=bytes(uuid.bytes).hex(), total_bytes=total,
+                                   driver_api_version=driver_version, compute_capability=f'{major}.{minor}')
+
+        from qsim.worker import simulate, simulate_qasm_sample
+        imported = time.monotonic()
+        if args.child == 'production':
+            simulate(source, output)
+            finished = time.monotonic()
+            import qsimcirq
+
+            native = qsimcirq.qsim
+            proof.update(native_module=native.__name__,
+                         native_sha256=hashlib.sha256(Path(native.__file__).read_bytes()).hexdigest())
+        else:
+            import qsimcirq
+
+            constructor = qsimcirq.QSimSimulator
+            request = json.loads(source.read_text())
+
+            def make_simulator(*, seed, qsim_options):
+                try:
+                    expected = {'f': 2, 't': 2, 'g': False, 'gmode': 0}
+                    options = qsim_options.as_dict()
+                    if seed != request['seed'] or any(options.get(k) != v for k, v in expected.items()):
+                        raise ValueError('simulator_options')
+                    if gpu:
+                        qsim_options.use_gpu = True
+                        qsim_options.gpu_mode = 0
+                        qsim_options.cpu_threads = 1
+                    simulator = constructor(seed=seed, qsim_options=qsim_options)
+                    proof.update(verify_simulator(simulator, args.child))
+                except Exception as error:
+                    proof.update(diagnostic_phase='constructor', diagnostic_type=type(error).__name__)
+                    if str(error) in {'simulator_options', 'native_backend'}:
+                        proof['failure'] = str(error)
+                    raise
+                native_run = simulator.run
+
+                def run_sample(*call_args, **kwargs):
+                    phase = 'native_run'
+                    try:
+                        sample = native_run(*call_args, **kwargs)
+                        if gpu:
+                            phase = 'cuda_synchronize'
+                            if checked(driver.cuCtxGetDevice()) != (device,):
+                                raise ValueError('unsupported_runtime')
+                            checked(driver.cuCtxSynchronize())
+                            if args.replay:
+                                context, = checked(driver.cuCtxGetCurrent())
+                                proof['trace_context'] = int(context)
+                            proof['synchronized'] = True
+                    except Exception as error:
+                        proof.update(diagnostic_phase=phase, diagnostic_type=type(error).__name__)
+                        if phase == 'cuda_synchronize':
+                            proof['failure'] = 'unsupported_runtime'
+                        raise
+                    return sample
+
+                simulator.run = run_sample
+                return simulator
+
+            with patch.object(qsimcirq, 'QSimSimulator', make_simulator):
+                simulate_qasm_sample(request, output)
+            finished = time.monotonic()
+
+        proof.update(output_finished=finished, worker_imported=imported,
+                     rss_peak_bytes=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024)
+        if gpu and args.replay:
+            context = proof.pop('trace_context', None)
+            try:
+                if json.loads(output.read_bytes()).get('status') == 'SUCCEEDED' and context:
+                    context_id = cupti.get_context_id(context)
+                    cupti.activity_flush_all(1)
+                    dropped = ctypes.c_size_t()
+                    cupti.activity_get_num_dropped_records(0, 0, ctypes.addressof(dropped))
+                    total_dropped = dropped.value
+                    for stream in {k['stream'] for k in kernels if k['context'] == context_id}:
+                        dropped.value = 0
+                        cupti.activity_get_num_dropped_records(context, stream, ctypes.addressof(dropped))
+                        total_dropped += dropped.value
+                    proof['kernel_trace'] = dict(kind='CUPTI_CONCURRENT_KERNEL', context_id=context_id,
+                                                 dropped_records=total_dropped, sample_kernels=kernels)
+            finally:
+                cupti.activity_disable(kind)
+        elif gpu:
+            peak = finish_vram_trace(trace)
+            # The existing collector rejects dropped records and other incomplete traces together.
+            proof['allocation_trace'].update(peak_bytes=peak, dropped_records=0 if peak else None)
+    except (ImportError, OSError, RuntimeError, ValueError) as error:
+        proof.setdefault('diagnostic_type', type(error).__name__)
+        proof['failure'] = str(error) if str(error) in {
+            'unsupported_runtime', 'missing_process_proof'} else (
+                'missing_device_proof' if gpu and args.replay else 'unsupported_runtime')
+    except Exception as error:
+        proof.setdefault('diagnostic_type', type(error).__name__)
+        raise
+    finally:
+        print(json.dumps(proof, sort_keys=True, allow_nan=False), flush=True)
+
+
+def audit(path, request, case_id, *, failure_only=False):
+    import numpy as np
+
+    if not path.is_file() or not 0 < path.stat().st_size <= MAX_FILE:
+        raise ValueError('invalid_output')
+    payload = json.loads(path.read_bytes())
+    if isinstance(payload, dict) and set(payload) == {'status', 'error'} and payload['status'] == 'FAILED':
+        category, _, _ = str(payload['error']).partition(':')
+        if category in {'invalid_circuit', 'unsupported_feature', 'invalid_binding',
+                        'resource_limit', 'execution_failed'}:
+            raise ValueError('worker_failed', category)
+    if failure_only:
+        return None, {}
+    if set(payload) != {'status', 'summary', 'artifact'} or payload['status'] != 'SUCCEEDED':
+        raise ValueError('invalid_output')
+    summary = payload['summary']
+    width = json.loads(FIXTURES.read_text())['screen'][case_id][1]
+    expected = dict(result_schema='qasm-samples/1', operation='sample',
+                    input_format=request['input_format'], shots=request['shots'], seed=request['seed'],
+                    qubits=width, registers=[dict(name='c', size=width, offset=0)],
+                    engine='qsim ' + importlib.metadata.version('qsimcirq'),
+                    importer='cirq ' + importlib.metadata.version('cirq-core'))
+    if (len(json.dumps(summary, allow_nan=False).encode()) > 2 * 1024**2
+            or any(summary.get(k) != v for k, v in expected.items())):
+        raise ValueError('invalid_output')
+    artifact = base64.b64decode(payload['artifact'], validate=True)
+    with np.load(io.BytesIO(artifact), allow_pickle=False) as archive:
+        if archive.files != ['classical_memory']:
+            raise ValueError('invalid_output')
+        rows = archive['classical_memory']
+    if rows.dtype != np.uint8 or rows.shape != (request['shots'], width) or (rows > 1).any():
+        raise ValueError('invalid_output')
+    keys = Counter(''.join(map(str, row)) for row in rows)
+    counts = dict(sorted(keys.items(), key=lambda item: (-item[1], item[0]))[:256])
+    actual = dict(counts=counts, counts_truncated=len(keys) > 256, preview=rows[:20].tolist(),
+                  preview_truncated=len(rows) > 20)
+    if any(summary.get(k) != v for k, v in actual.items()):
+        raise ValueError('invalid_output')
+    if case_id == 2 and list(keys) != ['10010000']:
+        raise ValueError('distribution_failure')
+    if case_id == 3 and keys.keys() - {'00000000', '11111111'}:
+        raise ValueError('distribution_failure')
+    stages = {key: summary.pop(key, None) for key in
+              ('compile_seconds', 'execution_seconds', 'elapsed_seconds')}
+    if any(type(value) not in (float, int) or not math.isfinite(value) or value < 0
+           for value in stages.values()):
+        raise ValueError('invalid_output')
+    if stages['compile_seconds'] + stages['execution_seconds'] > stages['elapsed_seconds'] + 2e-6:
+        raise ValueError('invalid_output')
+    stable = json.dumps(summary, sort_keys=True, separators=(',', ':')).encode()
+    return rows, dict(summary_sha256=hashlib.sha256(stable).hexdigest(),
+                      artifact_sha256=hashlib.sha256(artifact).hexdigest(),
+                      output_bytes=path.stat().st_size, stages=stages)
+
+
+def verify_attempt(proof, arm, host_bytes, *, replay=False):
+    if proof.get('failure'):
+        raise ValueError(proof['failure'])
+    limit = (3 if arm == 'production' else 12) * GIB
+    if proof.get('address_limit_bytes') != limit or proof.get('file_limit_bytes') != MAX_FILE:
+        raise ValueError('resource_refusal')
+    if not 0 < proof.get('rss_peak_bytes', 0) <= host_bytes * .75:
+        raise ValueError('resource_refusal')
+    if arm != 'cuda':
+        if (arm == 'cpu' and proof.get('options') != {'f': 2, 'g': False, 'gmode': 0, 't': 2}
+                or proof.get('native_module') not in CPU_MODULES):
+            raise ValueError('native_backend')
+        return
+    if (proof.get('native_module') != CUDA_MODULE or not proof.get('synchronized')
+            or proof.get('options') != {'f': 2, 'g': True, 'gmode': 0, 't': 1}):
+        raise ValueError('native_backend')
+    device = proof.get('device', {})
+    if not device.get('uuid') or device.get('total_bytes', 0) <= 0 or device.get('ordinal') != 0:
+        raise ValueError('missing_device_proof')
+    trace = proof.get('kernel_trace' if replay else 'allocation_trace', {})
+    if replay:
+        kernels = trace.get('sample_kernels', [])
+        context_id = trace.get('context_id')
+        if (trace.get('kind') != 'CUPTI_CONCURRENT_KERNEL' or trace.get('dropped_records') != 0 or not kernels
+                or type(context_id) is not int or context_id <= 0
+                or any(k['device'] != device['ordinal'] or k['context'] != context_id
+                       or 'SampleKernel' not in k.get('name', '')
+                       or not 0 < k['start'] < k['end'] for k in kernels)):
+            raise ValueError('missing_device_proof')
     else:
-        result = simulator.compute_amplitudes(circuit, indices, qubit_order=metadata['qubits'])
-    if cp is not None:
-        cp.cuda.runtime.deviceSynchronize()
-    executed = time.monotonic()
-    if shots:
-        memory = final_memory(result, metadata, shots)
-        assert memory.dtype == np.uint8 and memory.shape == (shots, width) and np.isin(memory, [0,1]).all()
-        np.savez_compressed(args.output, classical_memory=memory)
-    else:
-        amplitude = np.asarray(result, dtype=np.complex128)
-        probabilities = np.abs(amplitude)**2
-        assert np.isfinite(probabilities).all() and probabilities.shape == (len(indices),)
-        np.savez_compressed(args.output, bitstrings=request['bitstrings'], probabilities=probabilities, amplitudes=amplitude)
-    finished = time.monotonic()
-    if kind == 'control' and shots:
-        target = np.zeros(width, dtype=np.uint8)
-        target[[0,3]] = 1
-        np.testing.assert_array_equal(memory, np.tile(target, (shots,1)))
-    elif kind == 'control':
-        reference = cirq.Simulator(dtype=np.complex128).compute_amplitudes(circuit, indices, qubit_order=metadata['qubits'])
-        np.testing.assert_allclose(amplitude, reference, atol=2e-6, rtol=2e-4)
-        assert probabilities[2] > .99999
-    elif kind == 'ghz':
-        assert np.all(memory == memory[:, :1])
-        assert abs(float(memory[:,0].mean())-.5) <= .05
-    print(json.dumps({'status':'ok','case':args.child,'width':width,'depth':depth,'shots':shots,'format':fmt,
-                      'operation':operation,'arm':args.arm,'threads':args.threads,'fresh_s':finished-start,
-                      'import_s':imported-start,'prepare_s':prepared-imported,'solve_s':executed-prepared,
-                      'output_s':finished-executed,'native_module':native.__name__,
-                      'native_sha256':hashlib.sha256(Path(native.__file__).read_bytes()).hexdigest(),
-                      'gpu_base_bytes':used_before if gpu else None,
-                      'gpu_usable_bytes':total if gpu else None,
-                      'rss_peak_kib':resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
-                      'bytes':args.output.stat().st_size}))
+        peak = trace.get('peak_bytes')
+        if (trace.get('kind') != 'CUPTI_MEMORY2' or not trace.get('enabled')
+                or not isinstance(peak, int) or peak <= 0 or trace.get('dropped_records') != 0):
+            raise ValueError('missing_process_proof')
+        if peak > proof['device']['total_bytes'] * .75:
+            raise ValueError('resource_refusal')
+
+
+def qualify(case_id, pairs, expected, *, reference=False):
+    import numpy as np
+
+    arms = ('cpu',) if reference else ('cpu', 'cuda')
+    if len(pairs) != expected or any(set(trial) != set(arms) for trial in pairs):
+        return dict(status='incomplete_pairs', complete_pairs=len(pairs), planned_pairs=expected)
+    pools = {arm: np.concatenate([pair[arm] for pair in pairs]) for arm in arms}
+    planned_shots = expected * json.loads(FIXTURES.read_text())['screen'][case_id][4]
+    if any(len(rows) != planned_shots for rows in pools.values()):
+        return dict(status='incomplete_pairs', complete_pairs=len(pairs), planned_pairs=expected)
+    result = dict(status='passed', complete_pairs=len(pairs),
+                  shots_per_arm={arm: len(rows) for arm, rows in pools.items()})
+    if case_id == 3:
+        radius = math.sqrt(math.log(4 / .01) / (2 * len(pools['cpu'])))
+        rates = {arm: float(rows[:, 0].mean()) for arm, rows in pools.items()}
+        result.update(rates=rates, radius=radius,
+                      intervals={arm: [p-radius, p+radius] for arm, p in rates.items()})
+        if any(low < .45 or high > .55 for low, high in result['intervals'].values()):
+            result['status'] = 'distribution_failure'
+    if case_id == 9 and not reference:
+        metrics = [np.concatenate([rows.mean(axis=0), (rows[:, :-1] ^ rows[:, 1:]).mean(axis=0)])
+                   for rows in pools.values()]
+        delta = float(np.max(np.abs(metrics[0] - metrics[1])))
+        radius = math.sqrt(math.log(4 * 51 / .01) / 2) * sum(1/math.sqrt(a.shape[0]) for a in pools.values())
+        result.update(cpu_metrics=metrics[0].tolist(), cuda_metrics=metrics[1].tolist(),
+                      max_abs_delta=delta, radius=radius)
+        if delta + radius > .05:
+            result['status'] = 'distribution_failure'
+    return result
+
+
+def invoke(args, request, directory, arm, *, replay=False):
+    import numpy as np
+
+    request_data = json.dumps(request, sort_keys=True, separators=(',', ':')).encode()
+    request_hash = hashlib.sha256(request_data).hexdigest()
+    directory.mkdir(mode=0o700, parents=True)
+    (directory / 'request.json').write_bytes(request_data)
+    record = dict(arm=arm, replay=replay, request_sha256=request_hash)
+    rows = None
+    if args.stop_at is not None and time.time() + args.timeout > args.stop_at:
+        return rows, dict(record, status='deadline')
+    env = {key: os.environ[key] for key in ('PATH', 'LD_LIBRARY_PATH', 'PYTHONPATH',
+                                             'CUDA_VISIBLE_DEVICES', 'NVIDIA_VISIBLE_DEVICES')
+           if key in os.environ}
+    env.update(HOME=str(directory), TMPDIR=str(directory), PYTHONHASHSEED='0',
+               OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1', MKL_NUM_THREADS='1')
+    command = [sys.executable, __file__, '--child', arm, '--child-dir', str(directory)]
+    if replay:
+        command.append('--replay')
+    try:
+        with (directory / 'stdout.jsonl').open('w') as stdout, (directory / 'stderr.log').open('w') as stderr:
+            start = time.monotonic()
+            with subprocess.Popen(command, env=env, stdout=stdout, stderr=stderr, cwd=Path.cwd()) as process:
+                pid = process.pid
+                try:
+                    code = process.wait(timeout=args.timeout)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+                    raise
+        record.update(exit_code=code, process_pid=pid, process_seconds=time.monotonic()-start)
+        lines = (directory / 'stdout.jsonl').read_text(errors='replace').splitlines()
+        for line in reversed(lines):
+            try:
+                proof = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(proof, dict) or not {'pid', 'arm', 'request_sha256'} <= proof.keys():
+                continue
+            if (type(proof.get('pid')) is not int or proof['pid'] != pid
+                    or proof.get('arm') != arm or proof.get('request_sha256') != request_hash):
+                raise ValueError('process_identity')
+            record['proof'] = proof
+            break
+        if 'proof' in record:
+            try:
+                rows, details = audit(directory / 'result.json', request, args.case_id,
+                                      failure_only=bool(code))
+            except ValueError as error:
+                if len(error.args) == 2 and error.args[0] == 'worker_failed':
+                    record['worker_failure'] = error.args[1]
+                    if error.args[1] == 'resource_limit':
+                        raise ValueError('resource_refusal') from error
+                    if not code:
+                        raise ValueError(proof.get('failure', 'worker_failed')) from error
+                elif not code:
+                    verify_attempt(proof, arm, args.host_bytes, replay=replay)
+                    raise
+        if code:
+            raise ValueError('resource_refusal' if code == -signal.SIGXFSZ else 'child_failed')
+        if 'proof' not in record:
+            raise ValueError('invalid_output')
+        verify_attempt(proof, arm, args.host_bytes, replay=replay)
+        if not start <= proof['worker_imported'] <= proof['output_finished'] <= time.monotonic():
+            raise ValueError('process_identity')
+        record.update(status='passed', **details)
+        if not replay:
+            record.update(fresh_seconds=proof['output_finished'] - start,
+                          worker_imported_seconds=proof['worker_imported'] - start)
+        if args.case_id in (2, 3):
+            record['all_one_rate'] = float(np.all(rows == 1, axis=1).mean())
+        else:
+            record['marginals'] = rows.mean(axis=0).tolist()
+            record['adjacent_xor'] = (rows[:, :-1] ^ rows[:, 1:]).mean(axis=0).tolist()
+    except subprocess.TimeoutExpired:
+        record['status'] = 'timeout'
+    except (OSError, ValueError, IndexError, TypeError, KeyError, EOFError, zipfile.BadZipFile) as error:
+        category = str(error)
+        record['status'] = category if category in {
+            'resource_refusal', 'invalid_output', 'distribution_failure', 'unsupported_runtime',
+            'missing_device_proof', 'missing_process_proof', 'native_backend', 'simulator_options',
+            'process_identity', 'child_failed', 'worker_failed',
+        } else 'invalid_output'
+    return rows if record['status'] == 'passed' else None, record
 
 
 def run(args):
-    import numpy as np
+    from qsim import models, worker, qasm_adapter
+
     fixtures = json.loads(FIXTURES.read_text())
-    print(json.dumps({'fixture_sha256':hashlib.sha256(FIXTURES.read_bytes()).hexdigest(),'lane':'qsim'}),flush=True)
-    indices = range(len(fixtures['screen'])) if args.cases == 'all' else [int(i) for i in args.cases.split(',')]
-    rng = random.Random(184)
-    arms = [('cpu',2),('cpu',8)] + [(backend,1) for backend in args.gpu]
-    with tempfile.TemporaryDirectory() as directory:
-        for index in indices:
-            pooled = {}
-            _, _, _, _, shots, kind = fixtures['screen'][index]
-            for trial in range(args.trials):
-                records, results = {}, {}
-                ordered = arms.copy()
-                rng.shuffle(ordered)
-                for arm, threads in ordered:
-                    path = Path(directory) / 'result.npz'
-                    path.unlink(missing_ok=True)
-                    allowed = ('PATH','LD_LIBRARY_PATH','CUDA_VISIBLE_DEVICES','NVIDIA_VISIBLE_DEVICES','PYTHONPATH')
-                    env = {k:os.environ[k] for k in allowed if k in os.environ}
-                    env.update({k:str(threads) for k in ('OMP_NUM_THREADS','OPENBLAS_NUM_THREADS','MKL_NUM_THREADS')})
-                    env.update(CUPY_CACHE_DIR=str(Path(directory)/'cupy'), HOME=directory)
-                    cmd = [sys.executable,__file__,'--child',str(index),'--output',str(path),'--arm',arm,
-                           '--trial',str(trial),'--threads',str(threads),'--as-gib',str(args.as_gib),
-                           '--ram-gib',str(args.ram_gib),'--vram-gib',str(args.vram_gib)]
-                    # Attribute utilization and peak memory to a single assigned device
-                    # during this known child interval. The GPU arm runs alone.
-                    telemetry = None
-                    log = Path(directory) / 'telemetry.csv'
-                    try:
-                        if arm != 'cpu':
-                            with log.open('w') as fd:
-                                telemetry = subprocess.Popen(['nvidia-smi','--query-gpu=memory.used,utilization.gpu',
-                                                              '--format=csv,noheader,nounits','--loop-ms=100'],stdout=fd,stderr=subprocess.DEVNULL)
-                        proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=120)
-                        if proc.returncode:
-                            record = {'status':'failed','error':proc.stderr[-1500:]}
-                        else:
-                            record = json.loads(proc.stdout.splitlines()[-1])
-                            with np.load(path, allow_pickle=False) as data:
-                                results[arm,threads] = dict(data)
-                    except subprocess.TimeoutExpired:
-                        record = {'status':'timeout'}
-                    finally:
-                        if telemetry is not None:
-                            telemetry.terminate()
-                            telemetry.wait(timeout=5)
-                            points = [line.split(',') for line in log.read_text().splitlines()]
-                            points = [(int(m),int(u)) for m,u in points if m.strip().isdigit() and u.strip().isdigit()]
-                            record.update(gpu_peak_sample_mib=max((m for m,u in points),default=None),
-                                          max_gpu_sample_percent=max((u for m,u in points),default=None))
-                    records[arm,threads] = record
-                ref = results.get(('cpu',2))
-                for key, record in records.items():
-                    if record['status'] == 'ok':
-                        try:
-                            assert ref is not None
-                            result = results[key]
-                            if shots:
-                                assert result['classical_memory'].shape == ref['classical_memory'].shape
-                                pooled.setdefault(key,[]).append(result['classical_memory'])
-                            else:
-                                np.testing.assert_allclose(result['amplitudes'],ref['amplitudes'],atol=2e-6,rtol=2e-4)
-                                np.testing.assert_allclose(result['probabilities'],ref['probabilities'],atol=2e-6,rtol=2e-4)
-                                if kind == 'random':
-                                    np.testing.assert_allclose(result['amplitudes']*2**(record['width']/2),
-                                                               ref['amplitudes']*2**(record['width']/2),atol=3e-4,rtol=2e-3)
-                            assert record['rss_peak_kib']*1024 <= args.ram_gib*GIB*.75
-                            if key[0] != 'cpu':
-                                assert record['gpu_peak_sample_mib'] is not None
-                                assert record['gpu_peak_sample_mib'] <= args.vram_gib*1024*.75
-                            record['correctness'] = 'shape/analytic control' if shots else 'pass'
-                        except (AssertionError, ValueError) as error:
-                            record.update(status='incorrect',reason=str(error)[:1000])
-                    print(json.dumps({**record,'case':index,'case_spec':fixtures['screen'][index],
-                                      'arm':key[0],'threads':key[1],'trial':trial}),flush=True)
-            if shots and args.trials >= 5:
-                ref = np.concatenate(pooled[('cpu',2)]) if ('cpu',2) in pooled else None
-                if ref is None:
-                    continue
-                for key, rows in pooled.items():
-                    if key == ('cpu',2):
-                        continue
-                    arr = np.concatenate(rows)
-                    # Declared marginals and nearest-neighbor parity, with a
-                    # conservative simultaneous Hoeffding interval for differences.
-                    def metrics(a):
-                        return np.concatenate([a.mean(axis=0),(a[:,:-1]^a[:,1:]).mean(axis=0)])
-                    diffs = abs(metrics(arr)-metrics(ref))
-                    radius = np.sqrt(.5*np.log(4*len(diffs)/.01))*(1/np.sqrt(len(arr))+1/np.sqrt(len(ref)))
-                    max_delta = float(np.max(diffs))
-                    print(json.dumps({'case':index,'arm':key[0],'threads':key[1],'sample_trials':len(rows),
-                                      'shots_per_arm':len(arr),'max_abs_delta':max_delta,'ci_radius':float(radius),
-                                      'distribution_equivalent':bool(max_delta+radius <= .05 and len(rows)==args.trials)}),flush=True)
+    root = args.receipt.resolve()
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    receipt = (root / 'receipt.jsonl').open('x', buffering=1)
+
+    def emit(kind, **record):
+        with_record = dict(kind=kind, **record)
+        data = json.dumps(with_record, allow_nan=False, sort_keys=True)
+        print(data, file=receipt, flush=True)
+        # Private files keep process/device identities and complete output hashes.
+        print(json.dumps({k: v for k, v in with_record.items()
+                          if k in {'kind', 'case', 'trial', 'arm', 'status', 'replay'}}, sort_keys=True), flush=True)
+
+    order_rng = random.Random(fixtures['arm_order_seed'])
+    plan = []
+    inputs = {}
+    references = {}
+    for case, trials in fixtures['sampling']:
+        for trial in range(trials):
+            request = request_for(case, trial)
+            inputs[case, trial] = request
+            order = ['cpu', 'cuda']
+            order_rng.shuffle(order)
+            normalized = json.dumps(request, sort_keys=True, separators=(',', ':')).encode()
+            plan.append(dict(case=case, trial=trial, order=order, seed=request['seed'],
+                             circuit_sha256=hashlib.sha256(request['circuit'].encode()).hexdigest(),
+                             request_sha256=hashlib.sha256(normalized).hexdigest(),
+                             replay=trial == fixtures['replay_trial']))
+    sources = [Path(module.__file__) for module in (models, worker, qasm_adapter)]
+    sources += [FIXTURES, Path(__file__)]
+    lock = Path(worker.__file__).parents[1] / 'uv.lock'
+    sources.extend(path for path in (lock, FIXTURES.with_name('trace.lock')) if path.is_file())
+    cuda_spec = importlib.util.find_spec(CUDA_MODULE)
+    native_sha = hashlib.sha256(Path(cuda_spec.origin).read_bytes()).hexdigest() if cuda_spec else None
+    manifest = dict(plan=plan, replay_order=[case for case, _ in fixtures['sampling']],
+                    cuda_native_sha256=native_sha, python=sys.version, host_bytes=args.host_bytes, timeout_seconds=args.timeout,
+                    sources={path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in sources},
+                    packages={package: importlib.metadata.version(package) for package in
+                              ('numpy', 'cirq-core', 'qsimcirq', 'pydantic')})
+    (root / 'manifest.json').write_text(json.dumps(manifest, indent=2, sort_keys=True) + '\n')
+
+    if not args.freeze:
+        frozen = json.loads((args.reference / 'reference.json').read_text())
+        if frozen.get('manifest') != manifest or frozen.get('status') != 'passed':
+            emit('screen', status='reference_mismatch')
+            return 1
+        references = frozen['reference']
+
+    pools = {case: [] for case, _ in fixtures['sampling']}
+    pairs = {case: [] for case, _ in fixtures['sampling']}
+    device = None
+    halted = False
+    for pair in plan:
+        args.case_id, trial = pair['case'], pair['trial']
+        case = args.case_id
+        key = f'{case}-{trial}'
+        request = inputs[case, trial]
+        directory = root / key
+        case_rows, case_records = {}, {}
+        if args.freeze:
+            arms = [('production', False), ('cpu', False)]
+        else:
+            arms = [('cuda', True)] if pair['replay'] else []
+            arms += [(arm, False) for arm in pair['order']]
+        for arm, replay in arms:
+            rows, record = invoke(args, request, directory / ('replay' if replay else arm), arm, replay=replay)
+            if record['status'] == 'passed' and arm == 'cuda':
+                candidate = record['proof']['device'], record['proof']['native_sha256']
+                device = candidate if device is None else device
+                if candidate != device or candidate[1] != native_sha:
+                    record['status'] = 'process_identity'
+            if record['status'] == 'passed' and arm == 'cpu':
+                comparison = case_records['production'] if args.freeze else references[key]
+                fingerprint = (record['artifact_sha256'], record['summary_sha256'])
+                expected = (comparison['artifact_sha256'], comparison['summary_sha256'])
+                if any(record['proof'].get(key) != comparison['proof'].get(key)
+                       for key in ('native_module', 'native_sha256')):
+                    record['status'] = 'process_identity'
+                elif fingerprint != expected:
+                    record['status'] = 'reference_mismatch'
+            emit('attempt', case=case, trial=trial, **record)
+            if record['status'] != 'passed':
+                halted = True
+                break
+            if not replay:
+                case_rows[arm], case_records[arm] = rows, record
+        emit('pair', case=case, trial=trial, status='excluded' if halted else 'passed')
+        if halted:
+            break
+        if args.freeze:
+            del case_rows['production']
+            references[key] = case_records['cpu']
+        pools[case].append(case_rows)
+        pairs[case].append(case_records)
+        planned = dict(fixtures['sampling'])[case]
+        if len(pools[case]) == planned:
+            cell = qualify(case, pools[case], planned, reference=args.freeze)
+            if not args.freeze and cell['status'] == 'passed':
+                for arm in ('cpu', 'cuda'):
+                    times = sorted(pair[arm]['fresh_seconds'] for pair in pairs[case])
+                    cell.setdefault('fresh_seconds', {})[arm] = dict(
+                        median=statistics.median(times), empirical_p90=times[math.ceil(.9*len(times))-1])
+            emit('cell', case=case, **cell)
+            if cell['status'] != 'passed':
+                halted = True
+                break
+
+    for case, planned in fixtures['sampling']:
+        if len(pools[case]) < planned:
+            emit('cell', case=case, **qualify(case, pools[case], planned, reference=args.freeze))
+    status = 'incomplete' if halted else 'passed'
+    if args.freeze:
+        (root / 'reference.json').write_text(json.dumps(dict(status=status, manifest=manifest,
+                reference=references), sort_keys=True, indent=2) + '\n')
+    emit('screen', status=status)
+    receipt.close()
+    return int(halted)
 
 
 if __name__ == '__main__':
-    p = argparse.ArgumentParser()
-    p.add_argument('--child', type=int)
-    p.add_argument('--output', type=Path)
-    p.add_argument('--arm', choices=('cpu','cuda','custatevec'), default='cpu')
-    p.add_argument('--trial', type=int, default=0)
-    p.add_argument('--threads', type=int, choices=(1,2,8),default=2)
-    p.add_argument('--as-gib', type=int, choices=(12,48),default=12)
-    p.add_argument('--ram-gib', type=int, choices=(16,64),default=16)
-    p.add_argument('--vram-gib', type=int, choices=(12,16,24,80),default=16)
-    p.add_argument('--cases',default='all')
-    p.add_argument('--trials',type=int,choices=(1,5,20),default=5)
-    p.add_argument('--gpu',choices=('cuda','custatevec'),action='append',default=[])
-    args=p.parse_args()
-    child(args) if args.child is not None else run(args)
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--child', choices=('production', 'cpu', 'cuda'))
+    mode.add_argument('--freeze', action='store_true')
+    mode.add_argument('--run', action='store_true')
+    parser.add_argument('--child-dir', type=Path)
+    parser.add_argument('--replay', action='store_true')
+    parser.add_argument('--receipt', type=Path)
+    parser.add_argument('--reference', type=Path)
+    parser.add_argument('--host-bytes', type=int, default=16 * 1000**3)
+    parser.add_argument('--stop-at', type=float)
+    parser.add_argument('--timeout', type=int, choices=(120,), default=120)
+    args = parser.parse_args()
+    if args.child:
+        if args.child_dir is None or (args.replay and args.child != 'cuda'):
+            parser.error('--child needs --child-dir and replay needs a CUDA child')
+        child(args)
+    else:
+        if args.receipt is None or (args.run and (args.reference is None or args.stop_at is None)):
+            parser.error('--receipt is required and --run also requires --reference and --stop-at')
+        if args.host_bytes <= 0 or (args.stop_at is not None and not math.isfinite(args.stop_at)):
+            parser.error('invalid host memory or deadline')
+        sys.exit(run(args))
