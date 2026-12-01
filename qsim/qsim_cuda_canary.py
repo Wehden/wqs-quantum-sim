@@ -1,5 +1,6 @@
 """Private exact-image qsim qualification. Never imported by the service API."""
 import argparse
+import ctypes
 import hashlib
 import json
 from pathlib import Path
@@ -52,7 +53,54 @@ def verify_fixture(request):
     raise ValueError("The canary requires one of its frozen probability fixtures")
 
 
-def simulate(source, output, arm):
+class AllocationEvent(ctypes.Structure):
+    _fields_ = [
+        ("timestamp", ctypes.c_uint64), ("address", ctypes.c_uint64), ("bytes", ctypes.c_uint64),
+        ("context", ctypes.c_uint32), ("is_release", ctypes.c_uint32),
+    ]
+
+
+def peak_allocated_bytes(events):
+    active = {}
+    current = peak = 0
+    for event in sorted(events, key=lambda event: event.timestamp):
+        if not event.timestamp:
+            return None
+        key = (event.context, event.address)
+        if event.is_release:
+            if key not in active:
+                return None
+            current -= active.pop(key)
+        else:
+            if key in active or not event.bytes:
+                return None
+            active[key] = event.bytes
+            current += event.bytes
+            peak = max(peak, current)
+    return peak or None
+
+
+def start_vram_trace():
+    try:
+        trace = ctypes.CDLL("/opt/qsim/vram/wqs_vram.so")
+    except OSError:
+        return None
+    trace.wqs_vram_start.argtypes = []
+    trace.wqs_vram_start.restype = ctypes.c_int
+    return trace if trace.wqs_vram_start() else None
+
+
+def finish_vram_trace(trace):
+    if trace is None:
+        return None
+    events = ctypes.POINTER(AllocationEvent)()
+    trace.wqs_vram_finish.argtypes = [ctypes.POINTER(ctypes.POINTER(AllocationEvent))]
+    trace.wqs_vram_finish.restype = ctypes.c_int
+    count = trace.wqs_vram_finish(ctypes.byref(events))
+    return peak_allocated_bytes(events[:count]) if count > 0 else None
+
+
+def simulate(source, output, arm, *, measure_vram=False):
     gpu = arm == "cuda"
     request = json.loads(source.read_text())
     verify_fixture(request)
@@ -76,7 +124,12 @@ def simulate(source, output, arm):
         proof["native_sha256"] = hashlib.sha256(Path(native.__file__).read_bytes()).hexdigest()
         return simulator
 
-    simulate_qsim(request, output, simulator_factory=simulator_factory)
+    trace = start_vram_trace() if gpu and measure_vram else None
+    try:
+        simulate_qsim(request, output, simulator_factory=simulator_factory)
+    finally:
+        if gpu and measure_vram:
+            proof["peak_cuda_allocated_bytes"] = finish_vram_trace(trace)
     proof["rss_peak_kib"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     response = json.loads(output.read_text())
     response["summary"]["canary_native"] = proof
@@ -94,8 +147,9 @@ def main():
     parser.add_argument("arm", choices=("cpu", "cuda"))
     parser.add_argument("source", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--measure-vram", action="store_true")
     args = parser.parse_args()
-    simulate(args.source, args.output, args.arm)
+    simulate(args.source, args.output, args.arm, measure_vram=args.measure_vram)
 
 
 if __name__ == "__main__":

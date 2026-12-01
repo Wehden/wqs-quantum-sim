@@ -67,9 +67,17 @@ RUN --network=none python -m pip wheel --no-build-isolation --no-deps --no-index
     && targets="$(cuobjdump --list-elf /tmp/qsim-wheel/qsimcirq/qsim_cuda*.so)" \
     && for sm in 70 86 120; do printf '%s\n' "$targets" | grep -q "sm_${sm}\b" || exit 1; done
 
+COPY deploy/qsim-cuda/vram.c /build/vram.c
+RUN mkdir /vram \
+    && cp -L /usr/local/cuda-12.8/targets/x86_64-linux/lib/libcupti.so.12 /vram/ \
+    && gcc -std=c11 -Wall -Wextra -Werror -Wno-unused-parameter -shared -fPIC -pthread \
+        -I/usr/local/cuda-12.8/targets/x86_64-linux/include \
+        -Wl,-rpath,'$ORIGIN' -Wl,-z,defs /build/vram.c -L/vram -l:libcupti.so.12 -o /vram/wqs_vram.so
+
 FROM worker-base AS worker-qsim-cuda
 LABEL org.opencontainers.image.qsim-source=8d7150a7f796e8f7ebbf7587e67e80ed2674a5d0
 COPY qsim/qsim_cuda_canary.py /opt/qsim/qsim/
+COPY --from=qsim-cuda-build /vram /opt/qsim/vram
 COPY deploy/qsim-cuda/qualify.py /opt/qsim/
 RUN --mount=type=bind,from=qsim-cuda-build,source=/wheels,target=/wheels,readonly \
     uv pip install --python /opt/qsim-venv/bin/python --no-index --no-deps --reinstall /wheels/qsimcirq-0.22.1-*.whl \

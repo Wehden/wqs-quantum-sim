@@ -1,6 +1,5 @@
 """Run the fixed matrix from the actual candidate image in a SkyPilot job."""
 import base64
-import contextlib
 import hashlib
 import io
 import json
@@ -26,33 +25,10 @@ def solve(case, arm, directory, *, export=False):
         if key in os.environ:
             env[key] = os.environ[key]
     started = time.monotonic()
-    with tempfile.TemporaryFile(mode="w+") as samples:
-        monitor = None
-        if arm == "cuda":
-            with contextlib.suppress(OSError):
-                monitor = subprocess.Popen([
-                    "/usr/bin/nvidia-smi", "--query-gpu=memory.used,utilization.gpu",
-                    "--format=csv,noheader,nounits", "--loop-ms=100",
-                ], stdout=samples, stderr=subprocess.DEVNULL)
-        try:
-            process = subprocess.run(
-                [sys.executable, "-m", "qsim.qsim_cuda_canary", arm, str(source), str(output)],
-                check=True, stdout=subprocess.PIPE, text=True, env=env, timeout=120,
-            )
-        finally:
-            if monitor is not None:
-                monitor.terminate()
-                try:
-                    monitor.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    monitor.kill()
-                    monitor.wait()
-        samples.seek(0)
-        telemetry = []
-        for line in samples:
-            fields = line.replace(" ", "").strip().split(",")
-            if len(fields) == 2 and all(field.isdigit() for field in fields):
-                telemetry.append(tuple(map(int, fields)))
+    command = [sys.executable, "-m", "qsim.qsim_cuda_canary", arm, str(source), str(output)]
+    if arm == "cuda":
+        command.append("--measure-vram")
+    process = subprocess.run(command, check=True, stdout=subprocess.PIPE, text=True, env=env, timeout=120)
     elapsed = time.monotonic() - started
     native = json.loads(process.stdout)
     response = json.loads(output.read_text())
@@ -73,12 +49,9 @@ def solve(case, arm, directory, *, export=False):
         expected = np.zeros(64)
         expected[2] = 1
         np.testing.assert_allclose(probabilities, expected, atol=2e-6, rtol=0)
-    peak_vram_mib = max((memory for memory, _ in telemetry), default=0)
-    peak_utilization = max((utilization for _, utilization in telemetry), default=0)
     receipt = {
         "case": case, "arm": arm, "fresh_s": elapsed,
         "worker_s": response["summary"]["elapsed_seconds"],
-        "peak_vram_mib": peak_vram_mib, "peak_utilization": peak_utilization,
         "fixture_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
         "artifact_sha256": hashlib.sha256(artifact).hexdigest(), **native,
     }
