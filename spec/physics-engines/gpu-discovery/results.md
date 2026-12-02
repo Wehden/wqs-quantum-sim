@@ -404,6 +404,24 @@ from commit `58f6f1300bc86d3b282a1e6b444a864d20042cf1` under
 diagnostics after the screen. Those changes have offline test coverage and
 were added after the V100 attempt.
 
+### December 2 rerun
+
+SkyPilot advertised RTX 5080 and received the same four compatible GPU
+alternatives. It chose an RTX 3060. The refreshed CPU reference passed all
+11 inputs in both paths. The first CUDA replay reached native qsim
+sampling and then failed the harness's device check before synchronization.
+No pair qualified, so the screen stopped before the GHZ and 26-qubit cases.
+SkyPilot confirmed retirement of the single allocation 84 seconds after
+submission. The run used internal capacity.
+
+The diagnostics isolated the failure to the harness comparison of two
+`CUdevice` objects. In the replay image's pinned bindings, separate
+handles for ordinal 0 compare unequal as Python objects. Compare the
+integer device identifiers and still reject a mismatched device before
+synchronizing. Offline regression tests cover both cases. A live run
+with the correction is pending. The earlier V100 failure lacks the
+diagnostics needed to confirm the same cause.
+
 ## Remaining GPU measurements
 
 The frozen 28-qubit, depth-60 qsim circuit completed one local CPU reference

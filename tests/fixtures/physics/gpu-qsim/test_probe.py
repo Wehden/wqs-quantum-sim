@@ -7,6 +7,7 @@ import io
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 from pydantic import ValidationError
@@ -80,6 +81,33 @@ def test_cuda_rejects_fusion_drift_and_cpu_fallback(fusion, module, expected):
                                 _sim_module=SimpleNamespace(__name__=module, __file__=__file__))
     with pytest.raises(ValueError, match=expected):
         probe.verify_simulator(simulator, 'cuda')
+
+
+@pytest.mark.parametrize('active,expected', [(0, True), (1, False)])
+def test_cuda_synchronizes_only_the_assigned_device(active, expected):
+    class DeviceHandle:
+        def __init__(self, ordinal):
+            self.ordinal = ordinal
+
+        def __int__(self):
+            return self.ordinal
+
+    driver = SimpleNamespace(
+        cuCtxGetDevice=lambda: (0, DeviceHandle(active)),
+        cuCtxSynchronize=Mock(return_value=(0,)),
+    )
+
+    def checked(response):
+        assert response[0] == 0
+        return response[1:]
+
+    if expected:
+        probe.synchronize_device(driver, checked, DeviceHandle(0))
+        driver.cuCtxSynchronize.assert_called_once_with()
+    else:
+        with pytest.raises(ValueError, match='unsupported_runtime'):
+            probe.synchronize_device(driver, checked, DeviceHandle(0))
+        driver.cuCtxSynchronize.assert_not_called()
 
 
 @pytest.mark.parametrize('replay,trace,outcome', [

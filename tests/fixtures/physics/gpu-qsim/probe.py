@@ -80,6 +80,14 @@ def verify_simulator(simulator, arm):
                 native_sha256=hashlib.sha256(Path(native.__file__).read_bytes()).hexdigest())
 
 
+def synchronize_device(driver, checked, device):
+    active_device, = checked(driver.cuCtxGetDevice())
+    # The Python bindings return distinct handle objects for the same device.
+    if int(active_device) != int(device):
+        raise ValueError('unsupported_runtime')
+    checked(driver.cuCtxSynchronize())
+
+
 def child(args):
     limit = (3 if args.child == 'production' else 12) * GIB
     resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
@@ -182,9 +190,7 @@ def child(args):
                         sample = native_run(*call_args, **kwargs)
                         if gpu:
                             phase = 'cuda_synchronize'
-                            if checked(driver.cuCtxGetDevice()) != (device,):
-                                raise ValueError('unsupported_runtime')
-                            checked(driver.cuCtxSynchronize())
+                            synchronize_device(driver, checked, device)
                             if args.replay:
                                 context, = checked(driver.cuCtxGetCurrent())
                                 proof['trace_context'] = int(context)
