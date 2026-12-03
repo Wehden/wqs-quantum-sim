@@ -130,6 +130,34 @@ def test_stale_api_base_requires_exact_merge_ref_and_trusted_head(ref_sha,merge_
             m.validate_parent(api,'1','1','c'*40)
 
 
+@pytest.mark.parametrize('change', [None, 'base', 'head', 'tree', 'missing_tree'])
+def test_regenerated_merge_ref_requires_same_parents_and_tree(change):
+    fake = Fake()
+    fake.parent.update(event='pull_request', head_branch='topic', pull_requests=[
+        {'number': 7, 'head': {'repo': {'id': 1}, 'sha': SHA}},
+    ])
+    original = {'parents': [{'sha': 'b' * 40}, {'sha': SHA}], 'tree': {'sha': 'e' * 40}}
+    current = {'parents': [
+        {'sha': ('f' if change == 'base' else 'b') * 40},
+        {'sha': 'f' * 40 if change == 'head' else SHA},
+    ], 'tree': {} if change == 'missing_tree' else {'sha': ('f' if change == 'tree' else 'e') * 40}}
+
+    def api(method, path, body=None):
+        if path == '/git/commits/' + 'c' * 40:
+            return original
+        if path == '/git/commits/' + 'd' * 40:
+            return current
+        if path == '/git/ref/pull/7/merge':
+            return {'object': {'sha': 'd' * 40}}
+        return fake(method, path, body)
+
+    if change is None:
+        assert m.validate_parent(api, '1', '1', 'c' * 40) == fake.parent
+    else:
+        with pytest.raises(ValueError, match='trusted PR merge'):
+            m.validate_parent(api, '1', '1', 'c' * 40)
+
+
 def test_accepted_polling_reduces_api_budget():
     f=Fake(accepted=True)
     sleeps=[]
