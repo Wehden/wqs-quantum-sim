@@ -3,17 +3,17 @@ name = "qsim"
 version = "0.1.0"
 description = "Authenticated Clifft simulation service orchestrated by SkyPilot"
 requires-python = ">=3.12,<3.13"
-dependencies = ["fastapi==0.165.0", "httpx==0.28.1", "pyyaml==6.0.4", "cryptography==50.0.2", "numpy==2.5.5"]
+dependencies = ["fastapi==0.165.0", "httpx==0.29.0", "pyyaml==6.0.4", "cryptography==50.0.2", "numpy==2.5.5"]
 
 [project.optional-dependencies]
 backup = [
     "bech32==1.2.0",
-    "boto3==1.44.10",
+    "boto3==1.44.15",
     "jsonschema==4.26.0",
     "numpy==2.5.5",
 ]
 worker = [
-    "clifft==0.13.0",
+    "clifft==0.14.0",
     "numpy==2.5.5",
     "ply==3.11",
     # Upstream publishes no Emscripten distribution.
