@@ -422,6 +422,27 @@ synchronizing. Offline regression tests cover both cases. A live run
 with the correction is pending. The earlier V100 failure lacks the
 diagnostics needed to confirm the same cause.
 
+### December 4 validation on main
+
+The screen used the harness from the [PR #101 merge](https://github.com/Wehden/wqs-quantum-sim/pull/101)
+and retained the pinned native worker build. CPU preparation passed all 11
+inputs in both paths. SkyPilot selected a V100 from the four compatible
+alternatives, and confirmed retirement of the single allocation 89 seconds
+after submission. The run used internal capacity.
+
+The Case 2 CUDA replay passed. It returned all 256 expected `10010000`
+samples, synchronized successfully, and recorded one sampling kernel on
+the assigned device with zero dropped records. This validates the updated
+device check on V100.
+
+The first timed child selected `qsim_avx2` on the assigned worker. The
+separately frozen CPU reference used `qsim_avx512`. The artifact and
+stable-summary hashes matched exactly, but the CPU backend identity check
+excluded the pair and stopped the screen. The timed CUDA arm and both later
+cases were unreached. This run provides no qualifying CPU/CUDA timing or
+process VRAM peak. The next screen needs a frozen reference for the CPU
+backend selected by the worker.
+
 ## Remaining GPU measurements
 
 The frozen 28-qubit, depth-60 qsim circuit completed one local CPU reference
