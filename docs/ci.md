@@ -52,8 +52,10 @@ The child rechecks the local-enable flag and validates its active same-repositor
 parent, attempt, workflow and immutable checkout SHA. It requires GitHub Actions bot
 dispatch and triggering identities, the exact correlation title, and an assigned,
 active hosted parent controller. Direct manual child dispatches and human reruns
-cannot bypass normal routing. PRs retain their synthetic merge SHA, verified against GitHub's current PR merge ref
-and the parent's trusted head. Stale run API base metadata is not used as authority. The dispatched workflow head must match the parent's head.
+cannot bypass normal routing. PRs retain their synthetic merge SHA. The controller
+verifies it against GitHub's current PR merge ref and the parent's trusted head.
+If GitHub regenerated the merge commit, its ordered parents and tree must match
+the original. The dispatched workflow head must match the parent's head.
 Changed branches fail closed. Child concurrency is separate from parent concurrency.
 Only the hosted controller receives `actions: write`; the local runner receives no
 Actions write permission. The controller replaces the shell process so cancellation signals reach Python.

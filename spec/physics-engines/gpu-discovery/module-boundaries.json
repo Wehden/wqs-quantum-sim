@@ -9,8 +9,8 @@
     },
     {
       "module": "tests/fixtures/physics/gpu-qsim/probe.py",
-      "description": "Numerical fixture using the existing QASM preparation boundary.",
-      "allowed_imports_from": ["numpy", "cirq", "qsimcirq", "cupy", "qsim.qasm_adapter"],
+      "description": "Private numerical fixture using the production submission model, QASM worker and process allocation trace.",
+      "allowed_imports_from": ["numpy", "cirq", "qsimcirq", "cupy", "qsim.qasm_adapter", "qsim.models", "qsim.worker", "qsim.qsim_cuda_canary", "cupti", "cuda.bindings"],
       "forbidden_imports_from": ["qsim.api", "qsim.auth", "qsim.controller", "qsim.store", "qsim.settings", "sky", "runpod"]
     }
   ]

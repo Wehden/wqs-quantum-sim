@@ -1,7 +1,9 @@
 {
   "circuit_seed": 481516,
   "measurement_seed": 2317,
-  "bitstring_count": 64,
+  "sampling": [[2, 1], [3, 5], [9, 5]],
+  "arm_order_seed": 184,
+  "replay_trial": 0,
   "screen": [
     ["qasm2", 8, 0, "basis_probabilities", 0, "control"],
     ["qasm3", 8, 0, "basis_probabilities", 0, "control"],
