@@ -498,7 +498,8 @@ def run(args):
                               ('numpy', 'cirq-core', 'qsimcirq', 'pydantic')})
     (root / 'manifest.json').write_text(json.dumps(manifest, indent=2, sort_keys=True) + '\n')
 
-    if not args.freeze:
+    worker_reference = args.freeze or args.reference is None
+    if not worker_reference:
         frozen = json.loads((args.reference / 'reference.json').read_text())
         if frozen.get('manifest') != manifest or frozen.get('status') != 'passed':
             emit('screen', status='reference_mismatch')
@@ -516,11 +517,10 @@ def run(args):
         request = inputs[case, trial]
         directory = root / key
         case_rows, case_records = {}, {}
-        if args.freeze:
-            arms = [('production', False), ('cpu', False)]
-        else:
-            arms = [('cuda', True)] if pair['replay'] else []
-            arms += [(arm, False) for arm in pair['order']]
+        arms = [('production', False)] if worker_reference else []
+        if not args.freeze and pair['replay']:
+            arms.append(('cuda', True))
+        arms.extend((arm, False) for arm in (['cpu'] if args.freeze else pair['order']))
         for arm, replay in arms:
             rows, record = invoke(args, request, directory / ('replay' if replay else arm), arm, replay=replay)
             if record['status'] == 'passed' and arm == 'cuda':
@@ -529,7 +529,7 @@ def run(args):
                 if candidate != device or candidate[1] != native_sha:
                     record['status'] = 'process_identity'
             if record['status'] == 'passed' and arm == 'cpu':
-                comparison = case_records['production'] if args.freeze else references[key]
+                comparison = case_records['production'] if worker_reference else references[key]
                 fingerprint = (record['artifact_sha256'], record['summary_sha256'])
                 expected = (comparison['artifact_sha256'], comparison['summary_sha256'])
                 if any(record['proof'].get(key) != comparison['proof'].get(key)
@@ -546,8 +546,9 @@ def run(args):
         emit('pair', case=case, trial=trial, status='excluded' if halted else 'passed')
         if halted:
             break
-        if args.freeze:
+        if worker_reference:
             del case_rows['production']
+        if args.freeze:
             references[key] = case_records['cpu']
         pools[case].append(case_rows)
         pairs[case].append(case_records)
@@ -585,7 +586,7 @@ if __name__ == '__main__':
     parser.add_argument('--child-dir', type=Path)
     parser.add_argument('--replay', action='store_true')
     parser.add_argument('--receipt', type=Path)
-    parser.add_argument('--reference', type=Path)
+    parser.add_argument('--reference', type=Path, help='use an existing CPU reference instead of the worker reference')
     parser.add_argument('--host-bytes', type=int, default=16 * 1000**3)
     parser.add_argument('--stop-at', type=float)
     parser.add_argument('--timeout', type=int, choices=(120,), default=120)
@@ -595,8 +596,8 @@ if __name__ == '__main__':
             parser.error('--child needs --child-dir and replay needs a CUDA child')
         child(args)
     else:
-        if args.receipt is None or (args.run and (args.reference is None or args.stop_at is None)):
-            parser.error('--receipt is required and --run also requires --reference and --stop-at')
+        if args.receipt is None or (args.run and args.stop_at is None):
+            parser.error('--receipt is required and --run also requires --stop-at')
         if args.host_bytes <= 0 or (args.stop_at is not None and not math.isfinite(args.stop_at)):
             parser.error('invalid host memory or deadline')
         sys.exit(run(args))

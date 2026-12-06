@@ -443,6 +443,21 @@ cases were unreached. This run provides no qualifying CPU/CUDA timing or
 process VRAM peak. The next screen needs a frozen reference for the CPU
 backend selected by the worker.
 
+### December 6 worker-local reference screen
+
+The pinned image passed CPU preparation for all 11 inputs. The harness
+generated each live reference with the production CPU path on the assigned
+worker, keeping the reference outside the timed pair. SkyPilot selected an
+RTX 5060 Ti from the same four compatible GPU alternatives.
+
+The deterministic reference used `qsim_avx2` and returned all 256 expected
+`10010000` samples. The CUDA replay stopped during CUDA device
+initialization or discovery with driver status 2
+(`CUDA_ERROR_OUT_OF_MEMORY`). The receipt does not identify the specific
+driver call or the source of the memory error. No timed arm ran, so there
+were zero qualifying pairs and no sampling latency or VRAM peak. SkyPilot
+confirmed retirement about 352 seconds after submission.
+
 ## Remaining GPU measurements
 
 The frozen 28-qubit, depth-60 qsim circuit completed one local CPU reference
