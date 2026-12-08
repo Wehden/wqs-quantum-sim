@@ -80,12 +80,70 @@ def verify_simulator(simulator, arm):
                 native_sha256=hashlib.sha256(Path(native.__file__).read_bytes()).hexdigest())
 
 
+def cuda_call(proof, function, *args):
+    record = {'call': function.__name__}
+    proof.setdefault('cuda_calls', []).append(record)
+    try:
+        response = function(*args)
+    except Exception as error:
+        record['error_type'] = type(error).__name__
+        raise
+    record['status'] = int(response[0])
+    if record['status']:
+        proof['cuda_status'] = record['status']
+        raise ValueError('unsupported_runtime')
+    return response[1:]
+
+
 def synchronize_device(driver, checked, device):
-    active_device, = checked(driver.cuCtxGetDevice())
+    active_device, = checked(driver.cuCtxGetDevice)
     # The Python bindings return distinct handle objects for the same device.
     if int(active_device) != int(device):
         raise ValueError('unsupported_runtime')
-    checked(driver.cuCtxSynchronize())
+    checked(driver.cuCtxSynchronize)
+
+
+def start_kernel_trace():
+    from cupti import cupti
+
+    kernels = []
+    kind = cupti.ActivityKind.CONCURRENT_KERNEL
+
+    def completed(activities):
+        for activity in activities:
+            if activity.kind == kind and 'SampleKernel' in activity.name:
+                kernels.append(dict(name=activity.name, device=activity.device_id,
+                                    context=activity.context_id, stream=activity.stream_id,
+                                    start=activity.start,
+                                    end=activity.end))
+
+    cupti.activity_register_callbacks(lambda: (8 * 1024**2, 0), completed)
+    cupti.activity_enable(kind)
+    return cupti, kind, kernels
+
+
+def initialize_cuda(proof):
+    from cuda.bindings import driver
+
+    def checked(function, *args):
+        return cuda_call(proof, function, *args)
+
+    checked(driver.cuInit, 0)
+    if checked(driver.cuDeviceGetCount) != (1,):
+        raise ValueError('unsupported_runtime')
+    device, = checked(driver.cuDeviceGet, 0)
+    name, = checked(driver.cuDeviceGetName, 128, device)
+    uuid, = checked(driver.cuDeviceGetUuid, device)
+    total, = checked(driver.cuDeviceTotalMem, device)
+    driver_version, = checked(driver.cuDriverGetVersion)
+    major, = checked(driver.cuDeviceGetAttribute,
+        driver.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, device)
+    minor, = checked(driver.cuDeviceGetAttribute,
+        driver.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, device)
+    proof['device'] = dict(name=name.rstrip(b'\x00').decode(), ordinal=0,
+                           uuid=bytes(uuid.bytes).hex(), total_bytes=total,
+                           driver_api_version=driver_version, compute_capability=f'{major}.{minor}')
+    return driver, device, checked
 
 
 def child(args):
@@ -100,21 +158,7 @@ def child(args):
     gpu = args.child == 'cuda'
     try:
         if gpu and args.replay:
-            from cupti import cupti
-
-            kernels = []
-            kind = cupti.ActivityKind.CONCURRENT_KERNEL
-
-            def completed(activities):
-                for activity in activities:
-                    if activity.kind == kind and 'SampleKernel' in activity.name:
-                        kernels.append(dict(name=activity.name, device=activity.device_id,
-                                            context=activity.context_id, stream=activity.stream_id,
-                                            start=activity.start,
-                                            end=activity.end))
-
-            cupti.activity_register_callbacks(lambda: (8 * 1024**2, 0), completed)
-            cupti.activity_enable(kind)
+            cupti, kind, kernels = start_kernel_trace()
         elif gpu:
             from qsim.qsim_cuda_canary import finish_vram_trace, start_vram_trace
 
@@ -125,29 +169,7 @@ def child(args):
                 raise ValueError('missing_process_proof')
 
         if gpu:
-            from cuda.bindings import driver
-
-            def checked(response):
-                if int(response[0]):
-                    proof['cuda_status'] = int(response[0])
-                    raise ValueError('unsupported_runtime')
-                return response[1:]
-
-            checked(driver.cuInit(0))
-            if checked(driver.cuDeviceGetCount()) != (1,):
-                raise ValueError('unsupported_runtime')
-            device, = checked(driver.cuDeviceGet(0))
-            name, = checked(driver.cuDeviceGetName(128, device))
-            uuid, = checked(driver.cuDeviceGetUuid(device))
-            total, = checked(driver.cuDeviceTotalMem(device))
-            driver_version, = checked(driver.cuDriverGetVersion())
-            major, = checked(driver.cuDeviceGetAttribute(
-                driver.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, device))
-            minor, = checked(driver.cuDeviceGetAttribute(
-                driver.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, device))
-            proof['device'] = dict(name=name.rstrip(b'\x00').decode(), ordinal=0,
-                                   uuid=bytes(uuid.bytes).hex(), total_bytes=total,
-                                   driver_api_version=driver_version, compute_capability=f'{major}.{minor}')
+            driver, device, checked = initialize_cuda(proof)
 
         from qsim.worker import simulate, simulate_qasm_sample
         imported = time.monotonic()
@@ -192,7 +214,7 @@ def child(args):
                             phase = 'cuda_synchronize'
                             synchronize_device(driver, checked, device)
                             if args.replay:
-                                context, = checked(driver.cuCtxGetCurrent())
+                                context, = checked(driver.cuCtxGetCurrent)
                                 proof['trace_context'] = int(context)
                             proof['synchronized'] = True
                     except Exception as error:
@@ -498,14 +520,6 @@ def run(args):
                               ('numpy', 'cirq-core', 'qsimcirq', 'pydantic')})
     (root / 'manifest.json').write_text(json.dumps(manifest, indent=2, sort_keys=True) + '\n')
 
-    worker_reference = args.freeze or args.reference is None
-    if not worker_reference:
-        frozen = json.loads((args.reference / 'reference.json').read_text())
-        if frozen.get('manifest') != manifest or frozen.get('status') != 'passed':
-            emit('screen', status='reference_mismatch')
-            return 1
-        references = frozen['reference']
-
     pools = {case: [] for case, _ in fixtures['sampling']}
     pairs = {case: [] for case, _ in fixtures['sampling']}
     device = None
@@ -517,7 +531,7 @@ def run(args):
         request = inputs[case, trial]
         directory = root / key
         case_rows, case_records = {}, {}
-        arms = [('production', False)] if worker_reference else []
+        arms = [('production', False)]
         if not args.freeze and pair['replay']:
             arms.append(('cuda', True))
         arms.extend((arm, False) for arm in (['cpu'] if args.freeze else pair['order']))
@@ -529,7 +543,7 @@ def run(args):
                 if candidate != device or candidate[1] != native_sha:
                     record['status'] = 'process_identity'
             if record['status'] == 'passed' and arm == 'cpu':
-                comparison = case_records['production'] if worker_reference else references[key]
+                comparison = case_records['production']
                 fingerprint = (record['artifact_sha256'], record['summary_sha256'])
                 expected = (comparison['artifact_sha256'], comparison['summary_sha256'])
                 if any(record['proof'].get(key) != comparison['proof'].get(key)
@@ -546,8 +560,7 @@ def run(args):
         emit('pair', case=case, trial=trial, status='excluded' if halted else 'passed')
         if halted:
             break
-        if worker_reference:
-            del case_rows['production']
+        del case_rows['production']
         if args.freeze:
             references[key] = case_records['cpu']
         pools[case].append(case_rows)
@@ -586,7 +599,6 @@ if __name__ == '__main__':
     parser.add_argument('--child-dir', type=Path)
     parser.add_argument('--replay', action='store_true')
     parser.add_argument('--receipt', type=Path)
-    parser.add_argument('--reference', type=Path, help='use an existing CPU reference instead of the worker reference')
     parser.add_argument('--host-bytes', type=int, default=16 * 1000**3)
     parser.add_argument('--stop-at', type=float)
     parser.add_argument('--timeout', type=int, choices=(120,), default=120)

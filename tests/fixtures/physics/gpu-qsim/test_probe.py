@@ -83,6 +83,23 @@ def test_cuda_rejects_fusion_drift_and_cpu_fallback(fusion, module, expected):
         probe.verify_simulator(simulator, 'cuda')
 
 
+def test_cuda_diagnostics_record_failed_driver_call():
+    def cuInit(flags):
+        assert flags == 0
+        return (0,)
+
+    def cuDeviceGetCount():
+        return (2,)
+
+    proof = {}
+    assert probe.cuda_call(proof, cuInit, 0) == ()
+    with pytest.raises(ValueError, match='unsupported_runtime'):
+        probe.cuda_call(proof, cuDeviceGetCount)
+    assert proof == {'cuda_calls': [{'call': 'cuInit', 'status': 0},
+                                    {'call': 'cuDeviceGetCount', 'status': 2}],
+                     'cuda_status': 2}
+
+
 @pytest.mark.parametrize('active,expected', [(0, True), (1, False)])
 def test_cuda_synchronizes_only_the_assigned_device(active, expected):
     class DeviceHandle:
@@ -97,7 +114,8 @@ def test_cuda_synchronizes_only_the_assigned_device(active, expected):
         cuCtxSynchronize=Mock(return_value=(0,)),
     )
 
-    def checked(response):
+    def checked(function, *args):
+        response = function(*args)
         assert response[0] == 0
         return response[1:]
 
@@ -147,13 +165,11 @@ def test_missing_or_failed_pair_cannot_qualify():
     assert complete['radius'] == pytest.approx(.03112991)
 
 
-@pytest.mark.parametrize('worker_reference', [False, True])
 @pytest.mark.parametrize('fault,status,complete', [
     ('late_resource', 'incomplete_pairs', 0), ('cpu_identity', 'incomplete_pairs', 0),
     ('distribution', 'distribution_failure', 1), (None, 'passed', 1),
 ])
-def test_cell_timings_require_verified_reference_and_result(tmp_path, monkeypatch, fault, status, complete,
-                                                           worker_reference):
+def test_cell_timings_require_verified_reference_and_result(tmp_path, monkeypatch, fault, status, complete):
     fixtures = json.loads(probe.FIXTURES.read_text())
     fixtures['sampling'] = [[2, 1]]
     fixture_path = tmp_path / 'cases.json'
@@ -163,7 +179,7 @@ def test_cell_timings_require_verified_reference_and_result(tmp_path, monkeypatc
     def invoke_fixture(args, request, directory, arm, *, replay=False):
         if fault == 'late_resource' and arm == 'cuda' and not replay:
             return None, {'status': 'resource_refusal', 'arm': arm, 'replay': replay}
-        module = 'qsim_avx512' if args.freeze or not worker_reference else 'qsim_avx2'
+        module = 'qsim_avx512' if args.freeze else 'qsim_avx2'
         if fault == 'cpu_identity' and arm == 'cpu' and not args.freeze:
             module = 'qsim_basic'
         return np.zeros((request['shots'], 8), dtype=np.uint8), dict(
@@ -178,14 +194,12 @@ def test_cell_timings_require_verified_reference_and_result(tmp_path, monkeypatc
         monkeypatch.setattr(probe, 'qualify',
                             lambda *a, **kw: dict(status='distribution_failure', complete_pairs=1))
     screen = tmp_path / 'screen'
-    assert probe.run(SimpleNamespace(freeze=False, receipt=screen,
-                                     reference=None if worker_reference else reference, **config)) == (fault is not None)
+    assert probe.run(SimpleNamespace(freeze=False, receipt=screen, **config)) == (fault is not None)
     events = [json.loads(line) for line in (screen / 'receipt.jsonl').read_text().splitlines()]
     attempts = [r for r in events if r['kind'] == 'attempt']
-    if worker_reference:
-        first = attempts.pop(0)
-        assert first['arm'] == 'production'
-        assert first['proof']['native_module'] == 'qsim_avx2'
+    first = attempts.pop(0)
+    assert first['arm'] == 'production'
+    assert first['proof']['native_module'] == 'qsim_avx2'
     if fault == 'late_resource':
         assert [r['status'] for r in attempts] == [
             'passed', 'passed', 'resource_refusal',
