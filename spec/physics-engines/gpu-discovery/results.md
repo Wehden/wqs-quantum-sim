@@ -458,6 +458,17 @@ driver call or the source of the memory error. No timed arm ran, so there
 were zero qualifying pairs and no sampling latency or VRAM peak. SkyPilot
 confirmed retirement about 352 seconds after submission.
 
+### December 9 CUDA initialization diagnosis
+
+The worker-local AVX2 reference passed, and `cuInit(0)` returned
+`CUDA_ERROR_OUT_OF_MEMORY` on an RTX 5060 Ti. The worker reported about
+15.4 GiB free VRAM. A separate A/B on one SkyPilot worker used the same
+image and the same 16,000,000,000-byte container memory limit. Both fresh
+children with the 12 GiB address-space cap failed at `cuInit(0)`. Both
+children without that cap initialized CUDA successfully. Free VRAM stayed
+at 15,767 MiB across the four attempts. This comparison verified CUDA
+initialization. It yielded zero qualified sampling pairs.
+
 ## Remaining GPU measurements
 
 The frozen 28-qubit, depth-60 qsim circuit completed one local CPU reference

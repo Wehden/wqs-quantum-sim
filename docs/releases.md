@@ -192,28 +192,14 @@ Read/result/callback routes remain logically enabled during a hold; API replacem
 can briefly interrupt connections after the drain. A permanently stuck job or
 saturated cluster can prevent a drain indefinitely across operator retries.
 
-## Deployment time budget
+## Deployment supervision
 
-The CD job allows 240 minutes. Its configured external-call budgets total about
-179 minutes before cleanup when every stage approaches its limit:
-
-| Stage | Budget |
-| --- | --- |
-| Three image loads/pushes, including inspect/tag calls | 78 minutes |
-| Two drain waits, including the final status call and polling delay | About 34.2 minutes |
-| Backup and live acceptance hooks | 20 minutes |
-| Four deployment patches and rollout waits | About 29.3 minutes |
-| Admission control and deployment inventory calls | 16 minutes |
-| Three GitHub eligibility/current-main reads | 1.5 minutes |
-
-Scoped local image cleanup adds up to 12 minutes (two 120-second removals per
-image), bringing that configured call budget to about 191 minutes. The two Secret preflights add at most 672 seconds (16 references × two 10-second attempts plus one second between attempts × two passes), bringing the total to about 202.2 minutes.
-
-The remaining roughly 37.8 minutes covers checkout, artifact transfer, archive
-verification, local state writes and receipt upload. This is an allocation, not a
-guarantee against stalled storage or runner failure. Per-stage deadlines remain
-unchanged; simulations still have no execution deadline. Interrupted rollouts
-retain the recovery behavior below.
+GitHub Actions limits the CD runner job to 240 minutes. SkyPilot job completion
+comes from its native terminal job status. WQS uses the native start and end
+timestamps to measure duration. A stopped GitHub Actions runner can leave a
+SkyPilot job and its allocation active. Reconcile the recorded identities
+before another release attempt. Backup, image transfer and Kubernetes request
+budgets apply to those operations.
 
 ## Held qsim CUDA canary
 
