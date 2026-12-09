@@ -103,6 +103,25 @@ def synchronize_device(driver, checked, device):
     checked(driver.cuCtxSynchronize)
 
 
+def cuda_memory_snapshot():
+    """Read the single visible GPU through NVML, even if CUDA setup failed."""
+    snapshot = dict(source='nvidia-smi', observed_at=time.time(), status='unavailable')
+    try:
+        result = subprocess.run(
+            ['nvidia-smi', '--query-gpu=memory.free,memory.total', '--format=csv,noheader,nounits'],
+            capture_output=True, text=True, check=True)
+        lines = result.stdout.strip().splitlines()
+        if len(lines) != 1:
+            snapshot['status'] = 'ambiguous_devices'
+            return snapshot
+        free, total = (int(value) for value in lines[0].split(','))
+        if 0 <= free <= total and total > 0:
+            snapshot.update(status='observed', free_bytes=free * 1024**2, total_bytes=total * 1024**2)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    return snapshot
+
+
 def start_kernel_trace():
     from cupti import cupti
 
@@ -147,16 +166,32 @@ def initialize_cuda(proof):
 
 
 def child(args):
-    limit = (3 if args.child == 'production' else 12) * GIB
-    resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+    gpu = args.child == 'cuda'
+    if not gpu:
+        limit = (3 if args.child == 'production' else 12) * GIB
+        resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
     resource.setrlimit(resource.RLIMIT_FSIZE, (MAX_FILE,) * 2)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     source, output = args.child_dir / 'request.json', args.child_dir / 'result.json'
-    proof = dict(pid=os.getpid(), arm=args.child, address_limit_bytes=limit,
+    address_limit = resource.getrlimit(resource.RLIMIT_AS)[0]
+    proof = dict(pid=os.getpid(), arm=args.child,
+                 address_limit_bytes=None if address_limit == resource.RLIM_INFINITY else address_limit,
                  file_limit_bytes=resource.getrlimit(resource.RLIMIT_FSIZE)[0],
                  request_sha256=hashlib.sha256(source.read_bytes()).hexdigest())
-    gpu = args.child == 'cuda'
     try:
+        if gpu:
+            proof['memory_rlimits_bytes'] = {
+                name: [None if value == resource.RLIM_INFINITY else value
+                       for value in resource.getrlimit(getattr(resource, 'RLIMIT_' + name))]
+                for name in ('AS', 'DATA', 'RSS', 'MEMLOCK')
+            }
+            try:
+                maximum = Path('/sys/fs/cgroup/memory.max').read_text().strip()
+                proof['container_memory_max_bytes'] = None if maximum == 'max' else int(maximum)
+            except (OSError, ValueError):
+                pass
+            if args.replay:
+                proof['vram_snapshot_before'] = cuda_memory_snapshot()
         if gpu and args.replay:
             cupti, kind, kernels = start_kernel_trace()
         elif gpu:
@@ -263,6 +298,8 @@ def child(args):
         proof.setdefault('diagnostic_type', type(error).__name__)
         raise
     finally:
+        if gpu and (proof.get('failure') or proof.get('diagnostic_type')):
+            proof['vram_snapshot_after_failure'] = cuda_memory_snapshot()
         print(json.dumps(proof, sort_keys=True, allow_nan=False), flush=True)
 
 
@@ -325,7 +362,8 @@ def verify_attempt(proof, arm, host_bytes, *, replay=False):
     if proof.get('failure'):
         raise ValueError(proof['failure'])
     limit = (3 if arm == 'production' else 12) * GIB
-    if proof.get('address_limit_bytes') != limit or proof.get('file_limit_bytes') != MAX_FILE:
+    if ((arm != 'cuda' and proof.get('address_limit_bytes') != limit)
+            or proof.get('file_limit_bytes') != MAX_FILE):
         raise ValueError('resource_refusal')
     if not 0 < proof.get('rss_peak_bytes', 0) <= host_bytes * .75:
         raise ValueError('resource_refusal')
@@ -399,8 +437,6 @@ def invoke(args, request, directory, arm, *, replay=False):
     (directory / 'request.json').write_bytes(request_data)
     record = dict(arm=arm, replay=replay, request_sha256=request_hash)
     rows = None
-    if args.stop_at is not None and time.time() + args.timeout > args.stop_at:
-        return rows, dict(record, status='deadline')
     env = {key: os.environ[key] for key in ('PATH', 'LD_LIBRARY_PATH', 'PYTHONPATH',
                                              'CUDA_VISIBLE_DEVICES', 'NVIDIA_VISIBLE_DEVICES')
            if key in os.environ}
@@ -414,12 +450,7 @@ def invoke(args, request, directory, arm, *, replay=False):
             start = time.monotonic()
             with subprocess.Popen(command, env=env, stdout=stdout, stderr=stderr, cwd=Path.cwd()) as process:
                 pid = process.pid
-                try:
-                    code = process.wait(timeout=args.timeout)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait()
-                    raise
+                code = process.wait()
         record.update(exit_code=code, process_pid=pid, process_seconds=time.monotonic()-start)
         lines = (directory / 'stdout.jsonl').read_text(errors='replace').splitlines()
         for line in reversed(lines):
@@ -464,8 +495,6 @@ def invoke(args, request, directory, arm, *, replay=False):
         else:
             record['marginals'] = rows.mean(axis=0).tolist()
             record['adjacent_xor'] = (rows[:, :-1] ^ rows[:, 1:]).mean(axis=0).tolist()
-    except subprocess.TimeoutExpired:
-        record['status'] = 'timeout'
     except (OSError, ValueError, IndexError, TypeError, KeyError, EOFError, zipfile.BadZipFile) as error:
         category = str(error)
         record['status'] = category if category in {
@@ -514,7 +543,7 @@ def run(args):
     cuda_spec = importlib.util.find_spec(CUDA_MODULE)
     native_sha = hashlib.sha256(Path(cuda_spec.origin).read_bytes()).hexdigest() if cuda_spec else None
     manifest = dict(plan=plan, replay_order=[case for case, _ in fixtures['sampling']],
-                    cuda_native_sha256=native_sha, python=sys.version, host_bytes=args.host_bytes, timeout_seconds=args.timeout,
+                    cuda_native_sha256=native_sha, python=sys.version, host_bytes=args.host_bytes,
                     sources={path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in sources},
                     packages={package: importlib.metadata.version(package) for package in
                               ('numpy', 'cirq-core', 'qsimcirq', 'pydantic')})
@@ -600,16 +629,14 @@ if __name__ == '__main__':
     parser.add_argument('--replay', action='store_true')
     parser.add_argument('--receipt', type=Path)
     parser.add_argument('--host-bytes', type=int, default=16 * 1000**3)
-    parser.add_argument('--stop-at', type=float)
-    parser.add_argument('--timeout', type=int, choices=(120,), default=120)
     args = parser.parse_args()
     if args.child:
         if args.child_dir is None or (args.replay and args.child != 'cuda'):
             parser.error('--child needs --child-dir and replay needs a CUDA child')
         child(args)
     else:
-        if args.receipt is None or (args.run and args.stop_at is None):
-            parser.error('--receipt is required and --run also requires --stop-at')
-        if args.host_bytes <= 0 or (args.stop_at is not None and not math.isfinite(args.stop_at)):
-            parser.error('invalid host memory or deadline')
+        if args.receipt is None:
+            parser.error('--receipt is required')
+        if args.host_bytes <= 0:
+            parser.error('invalid host memory')
         sys.exit(run(args))

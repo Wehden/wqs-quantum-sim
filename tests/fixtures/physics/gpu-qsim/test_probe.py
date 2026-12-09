@@ -142,7 +142,7 @@ def test_cuda_synchronizes_only_the_assigned_device(active, expected):
 ])
 def test_cuda_requires_attributed_process_proof(replay, trace, outcome):
     data = dict(native_module=probe.CUDA_MODULE, options={'f': 2, 'g': True, 'gmode': 0, 't': 1},
-                synchronized=True, address_limit_bytes=12 * probe.GIB,
+                synchronized=True, address_limit_bytes=None, container_memory_max_bytes=16 * 1000**3,
                 file_limit_bytes=probe.MAX_FILE, rss_peak_bytes=probe.GIB,
                 device=dict(total_bytes=8 * probe.GIB, ordinal=0, uuid='fake-device'))
     data['kernel_trace' if replay else 'allocation_trace'] = trace
@@ -151,6 +151,28 @@ def test_cuda_requires_attributed_process_proof(replay, trace, outcome):
             probe.verify_attempt(data, 'cuda', 16 * probe.GIB, replay=replay)
     else:
         probe.verify_attempt(data, 'cuda', 16 * probe.GIB, replay=replay)
+
+
+def test_cuda_child_inherits_address_space_and_keeps_output_bounds(tmp_path, monkeypatch, capsys):
+    (tmp_path / 'request.json').write_text('{}')
+    configure = Mock()
+    monkeypatch.setattr(probe.resource, 'setrlimit', configure)
+    monkeypatch.setattr(probe.resource, 'getrlimit', Mock(side_effect=lambda limit: {
+        probe.resource.RLIMIT_AS: (probe.resource.RLIM_INFINITY,) * 2,
+        probe.resource.RLIMIT_FSIZE: (probe.MAX_FILE,) * 2,
+    }.get(limit, (0, 0))))
+    monkeypatch.setattr(probe, 'cuda_memory_snapshot', Mock(return_value={'status': 'observed', 'free_bytes': 0}))
+    monkeypatch.setattr(probe, 'start_kernel_trace', Mock(side_effect=ValueError('missing_device_proof')))
+
+    probe.child(SimpleNamespace(child='cuda', replay=True, child_dir=tmp_path))
+
+    assert configure.call_args_list == [
+        ((probe.resource.RLIMIT_FSIZE, (probe.MAX_FILE,) * 2),),
+        ((probe.resource.RLIMIT_CORE, (0, 0)),),
+    ]
+    proof = json.loads(capsys.readouterr().out)
+    assert proof['memory_rlimits_bytes']['AS'] == [None, None]
+    assert proof['vram_snapshot_before']['free_bytes'] == 0
 
 
 def test_missing_or_failed_pair_cannot_qualify():
@@ -188,7 +210,7 @@ def test_cell_timings_require_verified_reference_and_result(tmp_path, monkeypatc
 
     monkeypatch.setattr(probe, 'invoke', invoke_fixture)
     reference = tmp_path / 'reference'
-    config = dict(host_bytes=16 * 1000**3, timeout=120)
+    config = dict(host_bytes=16 * 1000**3)
     assert probe.run(SimpleNamespace(freeze=True, receipt=reference, **config)) == 0
     if fault == 'distribution':
         monkeypatch.setattr(probe, 'qualify',
@@ -254,7 +276,7 @@ print('native shutdown message')
 sys.exit(1)
 """)
     monkeypatch.setattr(probe, '__file__', str(child))
-    args = SimpleNamespace(stop_at=None, timeout=120, case_id=2, host_bytes=16 * probe.GIB)
+    args = SimpleNamespace(case_id=2, host_bytes=16 * probe.GIB)
     arm = 'cpu' if phase in {'constructor', 'native_run'} else 'cuda'
     rows, attempt = probe.invoke(args, probe.request_for(2, 0), tmp_path / 'attempt', arm, replay=arm == 'cuda')
     assert rows is None

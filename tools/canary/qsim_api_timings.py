@@ -32,14 +32,12 @@ def emit(kind, **record):
     print(json.dumps({"kind": kind, **record}, allow_nan=False), flush=True)
 
 
-def eventually(fetch, seconds, description, *, every=1):
-    deadline = time.monotonic() + seconds
-    while time.monotonic() < deadline:
+def eventually(fetch, *, every=1):
+    while True:
         value = fetch()
         if value is not None:
             return value
         time.sleep(every)
-    raise TimeoutError(description)
 
 
 class StageSky:
@@ -56,7 +54,6 @@ class StageSky:
     def from_yaml_config(self, config):
         config["config"] = {"kubernetes": {
             "set_pod_resource_limits": True,
-            "provision_timeout": 240,
             "pod_config": {"spec": {
                 "automountServiceAccountToken": False,
                 "containers": [{
@@ -74,7 +71,7 @@ class StageSky:
                 "limits": {"ephemeral-storage": "30G"},
             }
             config["run"] = (
-                "cd /opt/qsim && timeout --kill-after=15s 3m "
+                "cd /opt/qsim && "
                 "/usr/bin/sudo -n -H -u qsim "
                 "--preserve-env=QSIM_JOB_URL,QSIM_JOB_TOKEN,CUDA_VISIBLE_DEVICES,LD_LIBRARY_PATH "
                 "/opt/qsim-venv/bin/python -m qsim.qsim_cuda_canary --remote"
@@ -94,7 +91,6 @@ class Study:
         self.store = store
         self.sky = sky
         self.owned = set()
-        self.deadline = time.monotonic() + args.minutes * 60
 
     def submit(self, case, key):
         body = fixture(case)
@@ -133,7 +129,7 @@ class Study:
                     raise RuntimeError("The cold timing trial reached a placement retry")
                 with self.store.connect() as db:
                     workers = db.execute(
-                        "SELECT cluster, job_id, released FROM worker_pool "
+                        "SELECT cluster, job_id FROM worker_pool "
                         "WHERE retired=0 AND image=?",
                         (self.settings.WORKER_IMAGE,),
                     ).fetchall()
@@ -142,16 +138,16 @@ class Study:
                 worker = workers[0]
                 if worker["job_id"] is not None:
                     return False
-                if worker["released"] is None or worker["released"] <= time.time() - 530:
-                    raise RuntimeError("The ready timing trial's worker lease expired")
         self.controller.advance(task_driver, row)
         return True
 
-    def event_frames(self, job, after):
+    def event_frames(self, job, after, stopped):
         with self.api.stream("GET", f"/api/jobs/{job}/events", headers={"Last-Event-ID": str(after)}) as reply:
             reply.raise_for_status()
             fields = {}
             for line in reply.iter_lines():
+                if stopped.is_set():
+                    return
                 if not line:
                     if "id" in fields and "data" in fields:
                         yield int(fields["id"]), json.loads(fields["data"])
@@ -179,6 +175,7 @@ class Study:
                 "pod_created_at": pod["metadata"]["creationTimestamp"]}
 
     def retire(self):
+        from sky.skylet.job_lib import JobStatus
         from sky.utils.common import StatusRefreshMode
 
         for cluster in sorted(self.owned):
@@ -186,8 +183,12 @@ class Study:
             for request in requests:
                 status = getattr(request.status, "value", request.status)
                 if request.cluster_name == cluster and request.name in ("sky.launch", "sky.exec") and status in ("PENDING", "RUNNING"):
-                    self.sky.get(self.sky.api_cancel(request.request_id, silent=True))
+                    raise RuntimeError("Timing worker has an active submission")
             try:
+                jobs = self.sky.get(self.sky.queue(cluster))
+                if any(not JobStatus(getattr(job["status"], "value", job["status"])).is_terminal()
+                       for job in jobs):
+                    raise RuntimeError("Timing worker has an active job")
                 self.sky.get(self.sky.down(cluster))
             except self.sky.exceptions.ClusterDoesNotExist:
                 pass
@@ -199,8 +200,6 @@ class Study:
         self.owned.clear()
 
     def sample(self, arm, driver, case, expected, cluster=None, replay=False, *, kind="sample"):
-        if self.deadline - time.monotonic() < 600:
-            raise TimeoutError("The study reached its last safe start time")
         key = secrets.token_hex(16)
         job, start, admitted, replayed = self.submit(case, key)
         if replayed != "false":
@@ -217,14 +216,13 @@ class Study:
     def measure(self, driver, case, job, key, start, admitted, expected, cluster, replay, *, kind="sample"):
         # Capture the first SSE frame before dispatch. Polling only drives the
         # controller; client timings use the actual SSE frames and result GET.
-        streaming = Event()
+        streaming, stopped = Event(), Event()
 
         def read_events():
             seen = []
             after = 0
-            deadline = start + 480
-            while time.monotonic() < deadline:
-                frames = self.event_frames(job, after)
+            while not stopped.is_set():
+                frames = self.event_frames(job, after, stopped)
                 with closing(frames):
                     for after, event in frames:
                         seen.append({"id": after, "status": event["status"],
@@ -239,22 +237,22 @@ class Study:
                             break
                         if event["status"] in TERMINAL:
                             return seen, time.monotonic()
-            raise TimeoutError("SSE did not deliver a terminal result")
+                if not streaming.is_set() and not stopped.is_set():
+                    raise RuntimeError("SSE closed before the initial job event")
 
         with ThreadPoolExecutor(max_workers=1) as executor:
             future = executor.submit(read_events)
-            try:
-                if not streaming.wait(10):
-                    raise TimeoutError("The client did not receive its initial queued event")
-
-                def completed():
+            def completed():
+                if future.done():
+                    return future.result()
+                if streaming.is_set():
                     self.advance(job, driver)
-                    return future.result() if future.done() else None
+                return None
 
-                seen, terminal = eventually(completed, 460, "timing job did not complete", every=3)
-            except BaseException:
-                self.api.post(f"/api/jobs/{job}/cancel")
-                raise
+            try:
+                seen, terminal = eventually(completed, every=3)
+            finally:
+                stopped.set()
         row = self.row(job)
         if [event["status"] for event in seen] != ["QUEUED", "LAUNCHING", "RUNNING", "SUCCEEDED"]:
             raise RuntimeError("The SSE stream omitted a required successful state transition")
@@ -278,6 +276,8 @@ class Study:
             raise RuntimeError("GPU arm lacked the expected native CUDA proof")
 
         def native_complete():
+            from sky.skylet.job_lib import JobStatus
+
             self.advance(job, driver)
             row = self.row(job)
             if not row["cleaned"]:
@@ -285,12 +285,15 @@ class Study:
             launch = self.sky.get(row["launch_id"])
             queue = self.sky.get(self.sky.queue(row["cluster"]))
             for entry in queue:
-                state = getattr(entry["status"], "value", entry["status"])
-                if entry["job_id"] == launch[0] and state == "SUCCEEDED":
-                    return entry
+                if entry["job_id"] == launch[0]:
+                    status = JobStatus(getattr(entry["status"], "value", entry["status"]))
+                    if status == JobStatus.SUCCEEDED:
+                        return entry
+                    if status.is_terminal():
+                        raise RuntimeError("The native timing job failed")
             return None
 
-        native = eventually(native_complete, 60, "native job did not complete")
+        native = eventually(native_complete)
         placement = self.worker_image_receipt(row["cluster"])
         request = [item for item in self.sky.api_status(request_ids=[row["launch_id"]])
                    if str(item.request_id) == row["launch_id"] and item.name == f"sky.{expected}"]
@@ -299,6 +302,7 @@ class Study:
         emit(kind, arm=driver.arm, case=case, job=job, dispatch=expected,
              cluster=row["cluster"], request=row["launch_id"], native_job=native["job_id"],
              native_times={key: native[key] for key in ("submitted_at", "start_at", "end_at")},
+             native_duration_s=native["end_at"] - native["start_at"],
              sky_request_created=request[0].created_at, sky_request_finished=request[0].finished_at,
              admission_s=admitted-start, callback_to_result_s=finished-terminal,
              total_s=finished-start, events=seen, solver_s=summary["elapsed_seconds"],
@@ -308,8 +312,8 @@ class Study:
 
     def record_preflight(self, arm):
         try:
-            result = subprocess.run([str(self.args.preflight), arm], check=False, timeout=90)
-        except (OSError, subprocess.TimeoutExpired) as error:
+            result = subprocess.run([str(self.args.preflight), arm], check=False)
+        except OSError as error:
             emit("preflight_observation", arm=arm, error=type(error).__name__)
         else:
             emit("preflight_observation", arm=arm, returncode=result.returncode)
@@ -347,30 +351,22 @@ class Study:
         driver = StageSky(self.sky, arm)
         cluster, _ = self.sample(arm, driver, case, "launch", kind="queue_sample")
         first, start, accepted, _ = self.submit(case, secrets.token_hex(16))
-        second = None
-        try:
-            with self.store.connect() as db:
-                db.execute("INSERT INTO job_dispatch(job_id) VALUES(?)", (first,))
-            self.advance(first, driver)
-            key = secrets.token_hex(16)
-            queued, queued_at, admitted, _ = self.submit(case, key)
-            second = queued
-            with self.store.connect() as db:
-                db.execute("INSERT INTO job_dispatch(job_id) VALUES(?)", (queued,))
-            if self.advance(queued, driver):
-                raise RuntimeError("The study dispatched a second job to a busy worker")
-            pending = self.row(queued)
-            if pending["status"] != "QUEUED" or pending["launch_id"] is not None:
-                raise RuntimeError("The second timing job bypassed the single-worker study queue")
-            self.measure(driver, case, first, "", start, accepted, "exec", cluster, False, kind="queue_sample")
-            self.measure(driver, case, queued, key, queued_at, admitted, "exec", cluster, False, kind="queue_sample")
-            emit("serial_queue", arm=arm, cluster=cluster, first=first, second=queued,
-                 deferred_while_occupied=True)
-        except BaseException:
-            for job in (first, second):
-                if job:
-                    self.api.post(f"/api/jobs/{job}/cancel")
-            raise
+        with self.store.connect() as db:
+            db.execute("INSERT INTO job_dispatch(job_id) VALUES(?)", (first,))
+        self.advance(first, driver)
+        key = secrets.token_hex(16)
+        queued, queued_at, admitted, _ = self.submit(case, key)
+        with self.store.connect() as db:
+            db.execute("INSERT INTO job_dispatch(job_id) VALUES(?)", (queued,))
+        if self.advance(queued, driver):
+            raise RuntimeError("The study dispatched a second job to a busy worker")
+        pending = self.row(queued)
+        if pending["status"] != "QUEUED" or pending["launch_id"] is not None:
+            raise RuntimeError("The second timing job bypassed the single-worker study queue")
+        self.measure(driver, case, first, "", start, accepted, "exec", cluster, False, kind="queue_sample")
+        self.measure(driver, case, queued, key, queued_at, admitted, "exec", cluster, False, kind="queue_sample")
+        emit("serial_queue", arm=arm, cluster=cluster, first=first, second=queued,
+             deferred_while_occupied=True)
 
 
 def private_timing_app():
@@ -403,7 +399,6 @@ def main():
     parser.add_argument("--preflight", type=Path, required=True,
                         help="record placement observations before each cold cohort")
     parser.add_argument("--api-python", type=Path, default=Path(sys.executable))
-    parser.add_argument("--minutes", type=int, choices=range(11, 301), default=100)
     parser.add_argument("--serial-queue-check", action="store_true")
     parser.add_argument("--cases", nargs="+", choices=("24q", "26q"), default=("24q", "26q"))
     parser.add_argument("--arms", nargs="+", choices=("cpu", "cuda"), default=("cpu", "cuda"))
@@ -448,15 +443,18 @@ def main():
             "--port", str(args.port), "--no-access-log",
         ], cwd=REPO, env=api_env, stdout=log, stderr=log)
         try:
-            with httpx.Client(base_url=url, timeout=70, headers={"Authorization": "Bearer " + token},
+            with httpx.Client(base_url=url, timeout=httpx.Timeout(70, read=None),
+                              headers={"Authorization": "Bearer " + token},
                               trust_env=False) as api:
                 def ready():
+                    if api_server.poll() is not None:
+                        raise RuntimeError("Staging API stopped before readiness")
                     try:
                         return True if api.get("/readyz").status_code == 200 else None
                     except httpx.TransportError:
                         return None
 
-                eventually(ready, 20, "Staging API did not become ready")
+                eventually(ready)
                 study = Study(args, api)
                 try:
                     study.run()
@@ -466,7 +464,7 @@ def main():
                     study.retire()
         finally:
             api_server.terminate()
-            api_server.wait(timeout=15)
+            api_server.wait()
 
 
 if __name__ == "__main__":

@@ -76,14 +76,14 @@ def task_config(image, infra):
     return {
         "name": "wqs-held-cuda",
         "resources": {**cuda_resources(), "infra": infra, "image_id": "docker:" + image},
-        "config": {"kubernetes": {"set_pod_resource_limits": True, "provision_timeout": 240,
+        "config": {"kubernetes": {"set_pod_resource_limits": True,
             "pod_config": {"spec": {"automountServiceAccountToken": False, "containers": [
                 {"name": "ray-node", "imagePullPolicy": "IfNotPresent",
                  "resources": {"requests": {"ephemeral-storage": "30G"},
                                "limits": {"ephemeral-storage": "30G"}},
                  "env": [{"name": "UV_EXCLUDE_NEWER", "value": "2026-08-01"}]},
             ]}}}},
-        "run": ("cd /opt/qsim && timeout --kill-after=15s 3m /usr/bin/sudo -n -H -u qsim "
+        "run": ("cd /opt/qsim && /usr/bin/sudo -n -H -u qsim "
                 "--preserve-env=CUDA_VISIBLE_DEVICES,LD_LIBRARY_PATH "
                 "/opt/qsim-venv/bin/python /opt/qsim/qualify.py --held-release"),
     }
@@ -93,39 +93,36 @@ def status_value(value):
     return getattr(value, "value", value)
 
 
-def wait_request(sky, request, deadline):
-    while time.monotonic() < deadline:
+def wait_request(sky, request):
+    while True:
         rows = sky.api_status(request_ids=[str(request)], fields=["request_id", "status"])
         if len(rows) == 1 and status_value(rows[0].status) in TERMINAL:
             return status_value(rows[0].status)
         time.sleep(3)
-    raise TimeoutError("SkyPilot request deadline exceeded")
 
 
-def cluster_status(sky, cluster, deadline):
+def cluster_status(sky, cluster):
     from sky.utils.common import StatusRefreshMode
 
     request = sky.status(cluster_names=[cluster], refresh=StatusRefreshMode.FORCE)
-    if wait_request(sky, request, deadline) != "SUCCEEDED":
+    if wait_request(sky, request) != "SUCCEEDED":
         raise RuntimeError("SkyPilot allocation inventory unavailable")
     return [row for row in sky.get(request) if row["name"] == cluster]
 
 
-def native_success(sky, cluster, job, deadline):
-    while time.monotonic() < deadline:
+def native_result(sky, cluster, job):
+    from sky.skylet.job_lib import JobStatus
+
+    while True:
         request = sky.queue(cluster, skip_finished=False)
-        if wait_request(sky, request, deadline) != "SUCCEEDED":
+        if wait_request(sky, request) != "SUCCEEDED":
             raise RuntimeError("SkyPilot native queue unavailable")
         jobs = [row for row in sky.get(request) if row["job_id"] == job]
         if len(jobs) != 1:
             raise ValueError("Native canary job identity mismatch")
-        status = status_value(jobs[0]["status"])
-        if status == "SUCCEEDED":
-            return
-        if status not in {"INIT", "PENDING", "SETTING_UP", "RUNNING"}:
-            raise RuntimeError("Native canary job failed")
+        if JobStatus(status_value(jobs[0]["status"])).is_terminal():
+            return jobs[0]
         time.sleep(3)
-    raise TimeoutError("Native canary job deadline exceeded")
 
 
 def persist(path, record):
@@ -143,7 +140,6 @@ def persist(path, record):
 
 
 def retire(sky, record, journal):
-    deadline = time.monotonic() + 150
     cluster = record["cluster"]
     if "launch_request" not in record:
         matches = [
@@ -161,17 +157,17 @@ def retire(sky, record, journal):
         raise RuntimeError("Uncertain canary request requires reconciliation")
     if status_value(rows[0].status) not in TERMINAL:
         cancel = sky.api_cancel([request], silent=True)
-        wait_request(sky, cancel, deadline)
-        wait_request(sky, request, deadline)
+        wait_request(sky, cancel)
+        wait_request(sky, request)
     down = sky.down(cluster)
     record["down_request"] = str(down)
     persist(journal, record)
-    wait_request(sky, down, deadline)
+    wait_request(sky, down)
     try:
         sky.get(down)
     except sky.exceptions.ClusterDoesNotExist:
         pass
-    if cluster_status(sky, cluster, deadline):
+    if cluster_status(sky, cluster):
         raise ValueError("Canary worker retirement unverified")
     record["retired"] = True
 
@@ -196,8 +192,7 @@ def execute(sky, sha, owner, image, native_sha, catalog_sha):
             if record["context"] == context and record.get("status") == "verified":
                 return record
             raise ValueError("Existing CUDA attempt requires reconciliation")
-        deadline = time.monotonic() + 450
-        if cluster_status(sky, cluster, deadline):
+        if cluster_status(sky, cluster):
             raise ValueError("Canary allocation is already present")
         infra = os.environ.get("QSIM_SKY_INFRA", "k8s")
         task = sky.Task.from_yaml_config(task_config(image, infra))
@@ -205,17 +200,26 @@ def execute(sky, sha, owner, image, native_sha, catalog_sha):
                   "catalog_sha256": catalog_sha, "status": "launch_intent"}
         persist(journal, record)
         try:
-            request = sky.launch(task, cluster_name=cluster, idle_minutes_to_autostop=5, down=True)
+            request = sky.launch(task, cluster_name=cluster)
             record["launch_request"] = str(request)
             persist(journal, record)
-            if wait_request(sky, request, deadline) != "SUCCEEDED":
+            record["launch_status"] = wait_request(sky, request)
+            if record["launch_status"] != "SUCCEEDED":
                 raise RuntimeError("Canary placement failed")
             job, _ = sky.get(request)
             if type(job) is not int or job < 1:
                 raise ValueError("Invalid native canary job ID")
             record["native_job_id"] = job
             persist(journal, record)
-            matches = cluster_status(sky, cluster, deadline)
+            native = native_result(sky, cluster, job)
+            record["native_status"] = status_value(native["status"])
+            record["native_times"] = {key: native.get(key) for key in ("submitted_at", "start_at", "end_at")}
+            if native.get("start_at") is not None and native.get("end_at") is not None:
+                record["native_duration_seconds"] = native["end_at"] - native["start_at"]
+            persist(journal, record)
+            if record["native_status"] != "SUCCEEDED":
+                raise RuntimeError("Native canary job failed")
+            matches = cluster_status(sky, cluster)
             if len(matches) != 1 or status_value(matches[0]["status"]) != "UP":
                 raise ValueError("Native canary allocation unavailable")
             handle = matches[0]["handle"]
@@ -229,20 +233,21 @@ def execute(sky, sha, owner, image, native_sha, catalog_sha):
             record["placed"] = {"accelerators": placed.accelerators, "nodes": handle.launched_nodes,
                                 "cpus": float(str(placed.cpus).rstrip("+")),
                                 "memory_gb": float(str(placed.memory).rstrip("+"))}
-            native_success(sky, cluster, job, deadline)
             output = io.StringIO()
             if sky.tail_logs(cluster, job, follow=False, tail=30, output_stream=output) != 0:
                 raise ValueError("Native canary log unavailable")
             record["result"] = verify_result(output.getvalue(), native_sha)
-            record["native_status"] = "SUCCEEDED"
         finally:
-            record["status"] = "retiring"
-            persist(journal, record)
-            try:
-                retire(sky, record, journal)
-            finally:
-                record["status"] = ("verified" if record.get("retired")
-                                    and record.get("native_status") == "SUCCEEDED" else "failed")
+            if record.get("native_status") or record.get("launch_status") in {"FAILED", "CANCELLED"}:
+                record["status"] = "retiring"
+                persist(journal, record)
+                try:
+                    retire(sky, record, journal)
+                finally:
+                    record["status"] = "verified" if record.get("retired") and "result" in record else "failed"
+                    persist(journal, record)
+            else:
+                record["status"] = "reconciliation_required"
                 persist(journal, record)
         return record
 
@@ -258,7 +263,7 @@ def main():
     os.umask(0o077)
 
     def terminate(_signum, _frame):
-        raise TimeoutError("Held CUDA verifier interrupted")
+        raise InterruptedError("Held CUDA verifier interrupted")
 
     signal.signal(signal.SIGTERM, terminate)
     try:

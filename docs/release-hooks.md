@@ -51,9 +51,9 @@ job in its native queue, including finished jobs. A callback alone cannot pass.
 Controller progress and completed dispatcher cleanup are required. A missing or
 expired native queue/request fails acceptance; the hook does not infer success.
 
-The hook has a 540-second working budget inside the parent's unchanged 600-second
-process timeout. On timeout or failure it leaves admission held and never cancels,
-deletes or resubmits jobs automatically. Private `acceptance-<sha>.json` evidence
+The hook waits for job outcomes and has no elapsed-time cutoff for submitted
+jobs. On failure it leaves admission held and preserves the jobs. Private
+`acceptance-<sha>.json` evidence
 records submission intentions, idempotency nonce and returned job IDs so an
 operator can investigate an uncertain submission. It does not acquire the
 parent's held lock. Only the final sanitized acceptance JSON goes to stdout;

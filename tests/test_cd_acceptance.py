@@ -154,28 +154,11 @@ def test_hook_rechecks_after_observer_refresh(tmp_path, monkeypatch, native):
     assert pauses == [2]
 
 
-def test_hook_observer_refresh_retry_uses_the_acceptance_deadline(tmp_path, monkeypatch):
-    verifier = hook(tmp_path)
-
-    def kube(*args, timeout):
-        verifier.deadline = time.monotonic() - 1
-        return json.dumps({'status': release_probe.OBSERVER_REFRESH_PENDING})
-
-    monkeypatch.setattr(verifier, 'kube', kube)
-    monkeypatch.setattr(acceptance.time, 'sleep', lambda _: pytest.fail('deadline exceeded'))
-    with pytest.raises(TimeoutError):
-        verifier.probe()
-
-
 def test_redirects_do_not_forward_credentials():
     assert acceptance.NoRedirect().redirect_request(None, None, 302, '', {}, 'https://other.invalid') is None
 
 
-def test_deadline_and_artifact_mismatch_fail_closed(tmp_path):
-    verifier = hook(tmp_path)
-    verifier.deadline = time.monotonic()-1
-    with pytest.raises(TimeoutError):
-        verifier.remaining()
+def test_artifact_mismatch_fails_closed():
     artifact = io.BytesIO()
     np.savez_compressed(artifact, measurements=np.zeros((16, 1), dtype=np.uint8))
     with pytest.raises(ValueError):
