@@ -2,6 +2,10 @@
 
 **Status:** A100 screening and targeted confirmation recorded on 2026-11-22, with internal RTX 3060 confirmation on 2026-11-25 and two matched-depth screens on 2026-11-26. The A100 comparison used source baseline `cb3e557459421e6b4f33e5b412b50719609ac55b`.
 
+The [December 9 sampling screen](#managed-jobs-sampling-screen-december-9)
+found a CUDA speedup on the 26-qubit case. It is the first candidate for
+[GPU-by-default sampling](requirements.md#sampling-confirmation).
+
 ## Placement and provenance
 
 SkyPilot reported four allocatable V100 slots. Host telemetry showed one actual 16 GiB V100 with an existing process using about 8.1 GiB, and the idle RTX 3060 had 12 GiB. Neither met the reviewed internal allocation requirements. All GPU work used the existing SkyPilot authority. The owned Runpod attempts used one quoted Secure A100 at $1.79/hour. A custom-image attempt stalled at provisioning and its registry returned HTTP 401 to an anonymous pull. That attempt was canceled and removed. A public standard-image attempt found no US capacity. A subsequent SkyPilot request acquired one Secure A100 in Canada.
@@ -464,3 +468,27 @@ Keep the 26-qubit, depth-60 RTX 3060 result as a candidate for the fixed
 release canary. Additional sampling, larger-basis GPU timings beyond the
 three completed dense cells, and release-verifier acceptance still need
 execution. [Deployment plan](deployment-plan.md)
+
+## Managed Jobs sampling screen, December 9
+
+The internal managed job ran the harness at `8608a86894551188886f7e391bb05bd06d6bc0c3`.
+SkyPilot selected an RTX 3060 and the worker selected `qsim_avx2` for the CPU
+arm. The job completed all 11 CPU/CUDA pairs in 602.31 seconds of
+controller-reported job time. Its worker pods were absent after completion.
+
+| Case | Qualified pairs | CPU median | CUDA median |
+| --- | ---: | ---: | ---: |
+| 8-qubit deterministic | 1 | 5.98 s | 5.82 s |
+| 8-qubit GHZ | 5 | 5.49 s | 6.22 s |
+| 26-qubit, depth 20, 4,096 shots | 5 | 33.19 s | 18.14 s |
+
+The 26-qubit case was 1.83× faster at the median. Empirical p90 was 40.15 s
+on CPU and 18.20 s on CUDA. The largest difference among the sampled
+observables was 0.044 percentage points. Its simultaneous upper bound was
+3.16 percentage points, within the 5-point acceptance margin. Peak GPU
+allocations attributed to the sampling process were 512.13 MiB.
+
+These are fresh-process timings on one assigned worker. Public queue,
+provisioning and API latency are separate. The 26-qubit cell passed the screen
+and moves to paired confirmation. The small GHZ cell favors CPU in this screen.
+Other circuit depths and workloads need their own crossover measurements. [Confirmation and routing](requirements.md#sampling-confirmation)
