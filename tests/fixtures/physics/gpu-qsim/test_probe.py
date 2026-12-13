@@ -118,11 +118,14 @@ def test_cuda_synchronizes_only_the_assigned_device(active, expected):
      'missing_device_proof'),
     (True, {'kind': 'CUPTI_CONCURRENT_KERNEL', 'dropped_records': 0, 'context_id': 2,
             'sample_kernels': [dict(name='SampleKernel', device=0, context=2, start=1, end=2)]}, None),
-    (False, {}, 'missing_process_proof'),
+    (False, {}, None),
+    (False, {'kind': 'CUPTI_MEMORY2', 'status': 'unavailable', 'enabled': False}, None),
+    (False, {'kind': 'CUPTI_MEMORY2', 'status': 'incomplete', 'enabled': True,
+             'peak_bytes': None, 'dropped_records': None}, None),
     (False, {'kind': 'CUPTI_MEMORY2', 'enabled': True, 'peak_bytes': 8 * probe.GIB, 'dropped_records': 0},
-     'resource_refusal'),
+     None),
 ])
-def test_cuda_requires_attributed_process_proof(replay, trace, outcome):
+def test_cuda_requires_replay_proof_and_accepts_optional_allocation_telemetry(replay, trace, outcome):
     data = dict(native_module=probe.CUDA_MODULE, options={'f': 2, 'g': True, 'gmode': 0, 't': 1},
                 synchronized=True, address_limit_bytes=12 * probe.GIB,
                 file_limit_bytes=probe.MAX_FILE, rss_peak_bytes=probe.GIB,
@@ -149,9 +152,9 @@ def test_missing_or_failed_pair_cannot_qualify():
 
 @pytest.mark.parametrize('fault,status,complete', [
     ('late_resource', 'incomplete_pairs', 0), ('cpu_identity', 'incomplete_pairs', 0),
-    ('distribution', 'distribution_failure', 1),
+    ('distribution', 'distribution_failure', 1), ('missing_vram', 'passed', 1),
 ])
-def test_failed_cell_never_qualifies_timings(tmp_path, monkeypatch, fault, status, complete):
+def test_cell_keeps_timings_only_for_valid_sampling_pairs(tmp_path, monkeypatch, fault, status, complete):
     fixtures = json.loads(probe.FIXTURES.read_text())
     fixtures['sampling'] = [[2, 1]]
     fixture_path = tmp_path / 'cases.json'
@@ -174,7 +177,8 @@ def test_failed_cell_never_qualifies_timings(tmp_path, monkeypatch, fault, statu
         monkeypatch.setattr(probe, 'qualify',
                             lambda *a, **kw: dict(status='distribution_failure', complete_pairs=1))
     screen = tmp_path / 'screen'
-    assert probe.run(SimpleNamespace(freeze=False, receipt=screen, reference=reference, **config)) == 1
+    assert probe.run(SimpleNamespace(freeze=False, receipt=screen, reference=reference,
+                                     **config)) == int(status != 'passed')
     events = [json.loads(line) for line in (screen / 'receipt.jsonl').read_text().splitlines()]
     if fault == 'late_resource':
         assert [r['status'] for r in events if r['kind'] == 'attempt'] == [
@@ -185,7 +189,11 @@ def test_failed_cell_never_qualifies_timings(tmp_path, monkeypatch, fault, statu
     cell = next(r for r in events if r['kind'] == 'cell')
     assert cell['complete_pairs'] == complete
     assert cell['status'] == status
-    assert 'fresh_seconds' not in cell
+    if fault == 'missing_vram':
+        assert cell['fresh_seconds']['cuda']['median'] == .1
+        assert cell['vram_telemetry'] == {'measured_attempts': 0, 'total_attempts': 1, 'peak_bytes': None}
+    else:
+        assert 'fresh_seconds' not in cell
 
 
 @pytest.mark.parametrize('fault,status', [

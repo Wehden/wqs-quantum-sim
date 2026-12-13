@@ -24,6 +24,10 @@ dialect and shot count. Freeze the circuits and seeds before execution. Compare
 and apply the existing paired numerical and latency criteria. The measured
 cases determine the routing class. [Managed Jobs sampling screen](results.md#managed-jobs-sampling-screen-december-9)
 
+CPU remains the default for the tested 24- and 26-qubit sampling cells.
+Both fell below the median speedup criterion in the matched confirmation.
+[Matched confirmation results](results.md#matched-sampling-confirmation-december-12)
+
 Submit qualification and production jobs with `sky jobs launch` through the
 existing Laminar controller. Offer all accelerators compatible with the image
 and workload and let SkyPilot place them. Record the managed-job ID, terminal

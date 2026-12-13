@@ -471,7 +471,7 @@ execution. [Deployment plan](deployment-plan.md)
 
 ## Managed Jobs sampling screen, December 9
 
-The internal managed job ran the harness at `8608a86894551188886f7e391bb05bd06d6bc0c3`.
+Internal Managed Job 279 ran the harness at `8608a86894551188886f7e391bb05bd06d6bc0c3`.
 SkyPilot selected an RTX 3060 and the worker selected `qsim_avx2` for the CPU
 arm. The job completed all 11 CPU/CUDA pairs in 602.31 seconds of
 controller-reported job time. Its worker pods were absent after completion.
@@ -490,5 +490,36 @@ allocations attributed to the sampling process were 512.13 MiB.
 
 These are fresh-process timings on one assigned worker. Public queue,
 provisioning and API latency are separate. The 26-qubit cell passed the screen
-and moves to paired confirmation. The small GHZ cell favors CPU in this screen.
+and advanced to paired confirmation. The small GHZ cell favors CPU in this screen.
 Other circuit depths and workloads need their own crossover measurements. [Confirmation and routing](requirements.md#sampling-confirmation)
+
+## Matched sampling confirmation, December 12
+
+Internal Managed Job 280 selected an RTX 5060 Ti. Both OpenQASM 3 circuits
+used depth 20 and 4,096 shots per arm. The CPU was `qsim_avx2`, with two
+threads selected for 24 qubits and one for 26 qubits by the worker's
+calibration against the production CPU output.
+
+| Qubits | Valid pairs | CPU median / p90 | CUDA median / p90 | Median speedup (95% paired bootstrap interval) | 99% simultaneous upper bound on observable differences |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 24 | 20 | 8.83 / 9.80 s | 8.88 / 9.03 s | 0.99× (0.94–1.06×) | 1.57 percentage points |
+| 26 | 20 | 18.53 / 18.79 s | 16.59 / 16.72 s | 1.12× (1.11–1.12×) | 1.58 percentage points |
+
+SkyPilot recorded `FAILED` after 1,321.44 seconds with zero recoveries.
+The original harness excluded all CUDA attempts because its CUPTI
+`MEMORY2` collector returned no usable peak. The retained receipts show
+successful CUDA initialization, native qsim sampling and device synchronization
+for all 40 GPU attempts. The collector combined callback, dropped-record
+and allocation-accounting failures into a missing peak, so the receipt
+cannot identify the underlying failure or establish peak VRAM.
+
+The table comes from an independent audit of both arms' retained sample
+artifacts and process receipts. All pairs passed the 5-point distribution
+margin. The recovered timings measure process launch through exit, including
+trace shutdown. The RTX 3060 screen above measured launch through result
+write and ran on a different CPU/GPU combination.
+
+CPU remains the default for both tested sampling sizes. The RTX 3060
+screen's five 26-qubit pairs justified confirmation. On the RTX 5060 Ti,
+both matched sizes fell below the 1.5× speedup threshold. These data
+qualify neither size for GPU-default routing.

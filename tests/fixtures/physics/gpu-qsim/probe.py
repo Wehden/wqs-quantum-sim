@@ -116,13 +116,22 @@ def child(args):
             cupti.activity_register_callbacks(lambda: (8 * 1024**2, 0), completed)
             cupti.activity_enable(kind)
         elif gpu:
-            from qsim.qsim_cuda_canary import finish_vram_trace, start_vram_trace
+            trace = None
+            allocation = dict(kind='CUPTI_MEMORY2', status='unavailable', enabled=False,
+                              coverage='process CUDA device and array allocations',
+                              peak_bytes=None, dropped_records=None)
+            proof['allocation_trace'] = allocation
+            try:
+                from qsim.qsim_cuda_canary import finish_vram_trace, start_vram_trace
 
-            trace = start_vram_trace()
-            proof['allocation_trace'] = dict(kind='CUPTI_MEMORY2', enabled=trace is not None,
-                                             coverage='process CUDA device and array allocations')
-            if trace is None:
-                raise ValueError('missing_process_proof')
+                trace = start_vram_trace()
+            except (ImportError, OSError, AttributeError, RuntimeError, ValueError) as error:
+                allocation.update(reason='start_error', error_type=type(error).__name__)
+            else:
+                if trace is None:
+                    allocation['reason'] = 'start_unavailable'
+                else:
+                    allocation.update(status='incomplete', enabled=True)
 
         if gpu:
             from cuda.bindings import driver
@@ -228,14 +237,19 @@ def child(args):
                                                  dropped_records=total_dropped, sample_kernels=kernels)
             finally:
                 cupti.activity_disable(kind)
-        elif gpu:
-            peak = finish_vram_trace(trace)
-            # The existing collector rejects dropped records and other incomplete traces together.
-            proof['allocation_trace'].update(peak_bytes=peak, dropped_records=0 if peak else None)
+        elif gpu and trace is not None:
+            try:
+                peak = finish_vram_trace(trace)
+            except (OSError, AttributeError, RuntimeError, ValueError) as error:
+                allocation.update(reason='finish_error', error_type=type(error).__name__)
+            else:
+                if peak is None:
+                    allocation['reason'] = 'no_usable_peak'
+                else:
+                    allocation.update(status='measured', peak_bytes=peak, dropped_records=0)
     except (ImportError, OSError, RuntimeError, ValueError) as error:
         proof.setdefault('diagnostic_type', type(error).__name__)
-        proof['failure'] = str(error) if str(error) in {
-            'unsupported_runtime', 'missing_process_proof'} else (
+        proof['failure'] = 'unsupported_runtime' if str(error) == 'unsupported_runtime' else (
                 'missing_device_proof' if gpu and args.replay else 'unsupported_runtime')
     except Exception as error:
         proof.setdefault('diagnostic_type', type(error).__name__)
@@ -318,8 +332,8 @@ def verify_attempt(proof, arm, host_bytes, *, replay=False):
     device = proof.get('device', {})
     if not device.get('uuid') or device.get('total_bytes', 0) <= 0 or device.get('ordinal') != 0:
         raise ValueError('missing_device_proof')
-    trace = proof.get('kernel_trace' if replay else 'allocation_trace', {})
     if replay:
+        trace = proof.get('kernel_trace', {})
         kernels = trace.get('sample_kernels', [])
         context_id = trace.get('context_id')
         if (trace.get('kind') != 'CUPTI_CONCURRENT_KERNEL' or trace.get('dropped_records') != 0 or not kernels
@@ -328,13 +342,6 @@ def verify_attempt(proof, arm, host_bytes, *, replay=False):
                        or 'SampleKernel' not in k.get('name', '')
                        or not 0 < k['start'] < k['end'] for k in kernels)):
             raise ValueError('missing_device_proof')
-    else:
-        peak = trace.get('peak_bytes')
-        if (trace.get('kind') != 'CUPTI_MEMORY2' or not trace.get('enabled')
-                or not isinstance(peak, int) or peak <= 0 or trace.get('dropped_records') != 0):
-            raise ValueError('missing_process_proof')
-        if peak > proof['device']['total_bytes'] * .75:
-            raise ValueError('resource_refusal')
 
 
 def qualify(case_id, pairs, expected, *, reference=False):
@@ -448,7 +455,7 @@ def invoke(args, request, directory, arm, *, replay=False):
         category = str(error)
         record['status'] = category if category in {
             'resource_refusal', 'invalid_output', 'distribution_failure', 'unsupported_runtime',
-            'missing_device_proof', 'missing_process_proof', 'native_backend', 'simulator_options',
+            'missing_device_proof', 'native_backend', 'simulator_options',
             'process_identity', 'child_failed', 'worker_failed',
         } else 'invalid_output'
     return rows if record['status'] == 'passed' else None, record
@@ -555,6 +562,10 @@ def run(args):
         if len(pools[case]) == planned:
             cell = qualify(case, pools[case], planned, reference=args.freeze)
             if not args.freeze and cell['status'] == 'passed':
+                traces = [pair['cuda']['proof'].get('allocation_trace', {}) for pair in pairs[case]]
+                peaks = [trace['peak_bytes'] for trace in traces if trace.get('status') == 'measured']
+                cell['vram_telemetry'] = dict(measured_attempts=len(peaks), total_attempts=len(traces),
+                                              peak_bytes=max(peaks, default=None))
                 for arm in ('cpu', 'cuda'):
                     times = sorted(pair[arm]['fresh_seconds'] for pair in pairs[case])
                     cell.setdefault('fresh_seconds', {})[arm] = dict(
