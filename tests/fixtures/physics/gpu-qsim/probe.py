@@ -342,6 +342,13 @@ def verify_attempt(proof, arm, host_bytes, *, replay=False):
                        or 'SampleKernel' not in k.get('name', '')
                        or not 0 < k['start'] < k['end'] for k in kernels)):
             raise ValueError('missing_device_proof')
+    else:
+        trace = proof.get('allocation_trace', {})
+        peak = trace.get('peak_bytes')
+        if (trace.get('kind') == 'CUPTI_MEMORY2' and trace.get('enabled')
+                and trace.get('dropped_records') == 0 and type(peak) is int
+                and peak > device['total_bytes'] * .75):
+            raise ValueError('resource_refusal')
 
 
 def qualify(case_id, pairs, expected, *, reference=False):

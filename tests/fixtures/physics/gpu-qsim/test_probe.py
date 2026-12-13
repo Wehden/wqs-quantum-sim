@@ -122,8 +122,12 @@ def test_cuda_synchronizes_only_the_assigned_device(active, expected):
     (False, {'kind': 'CUPTI_MEMORY2', 'status': 'unavailable', 'enabled': False}, None),
     (False, {'kind': 'CUPTI_MEMORY2', 'status': 'incomplete', 'enabled': True,
              'peak_bytes': None, 'dropped_records': None}, None),
-    (False, {'kind': 'CUPTI_MEMORY2', 'enabled': True, 'peak_bytes': 8 * probe.GIB, 'dropped_records': 0},
-     None),
+    (False, {'kind': 'CUPTI_MEMORY2', 'status': 'measured', 'enabled': True,
+             'peak_bytes': 6 * probe.GIB, 'dropped_records': 0}, None),
+    (False, {'kind': 'CUPTI_MEMORY2', 'status': 'measured', 'enabled': True,
+             'peak_bytes': 6 * probe.GIB + 1, 'dropped_records': 0}, 'resource_refusal'),
+    (False, {'kind': 'CUPTI_MEMORY2', 'status': 'incomplete', 'enabled': True,
+             'peak_bytes': 8 * probe.GIB, 'dropped_records': 1}, None),
 ])
 def test_cuda_requires_replay_proof_and_accepts_optional_allocation_telemetry(replay, trace, outcome):
     data = dict(native_module=probe.CUDA_MODULE, options={'f': 2, 'g': True, 'gmode': 0, 't': 1},
