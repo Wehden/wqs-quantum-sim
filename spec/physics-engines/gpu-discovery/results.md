@@ -509,9 +509,18 @@ SkyPilot recorded `FAILED` after 1,321.44 seconds with zero recoveries.
 The original harness excluded all CUDA attempts because its CUPTI
 `MEMORY2` collector returned no usable peak. The retained receipts show
 successful CUDA initialization, native qsim sampling and device synchronization
-for all 40 GPU attempts. The collector combined callback, dropped-record
-and allocation-accounting failures into a missing peak, so the receipt
-cannot identify the underlying failure or establish peak VRAM.
+for all 40 GPU attempts.
+
+Managed Job 284 reproduced the trace failure on the RTX 5060 Ti with
+the same sampling case and CUPTI library. Callback registration and
+activity enable succeeded. After sampling, `cuptiActivityDisable`
+returned result 2 (`CUPTI_ERROR_INVALID_DEVICE`). The collector returned
+early, leaving the final flush uncalled and the VRAM peak unknown.
+The same diagnostic image in Managed Job 283 on an RTX 5080 delivered
+six allocation and release records, zero drops and a 512.13 MiB peak.
+The reported CUDA driver API versions differed, so these runs isolate
+the failing call on the 5060 Ti setup without establishing the driver-level
+cause. [CUPTI result codes](https://docs.nvidia.com/cupti/12.8/api/group__CUPTI__RESULT__API.html)
 
 The table comes from an independent audit of both arms' retained sample
 artifacts and process receipts. All pairs passed the 5-point distribution
