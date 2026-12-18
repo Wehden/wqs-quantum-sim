@@ -83,6 +83,23 @@ def test_cuda_rejects_fusion_drift_and_cpu_fallback(fusion, module, expected):
         probe.verify_simulator(simulator, 'cuda')
 
 
+def test_cuda_diagnostics_record_failed_driver_call():
+    def cuInit(flags):
+        assert flags == 0
+        return (0,)
+
+    def cuDeviceGetCount():
+        return (2,)
+
+    proof = {}
+    assert probe.cuda_call(proof, cuInit, 0) == ()
+    with pytest.raises(ValueError, match='unsupported_runtime'):
+        probe.cuda_call(proof, cuDeviceGetCount)
+    assert proof == {'cuda_calls': [{'call': 'cuInit', 'status': 0},
+                                    {'call': 'cuDeviceGetCount', 'status': 2}],
+                     'cuda_status': 2}
+
+
 @pytest.mark.parametrize('active,expected', [(0, True), (1, False)])
 def test_cuda_synchronizes_only_the_assigned_device(active, expected):
     class DeviceHandle:
@@ -97,7 +114,8 @@ def test_cuda_synchronizes_only_the_assigned_device(active, expected):
         cuCtxSynchronize=Mock(return_value=(0,)),
     )
 
-    def checked(response):
+    def checked(function, *args):
+        response = function(*args)
         assert response[0] == 0
         return response[1:]
 
@@ -131,7 +149,7 @@ def test_cuda_synchronizes_only_the_assigned_device(active, expected):
 ])
 def test_cuda_requires_replay_proof_and_accepts_optional_allocation_telemetry(replay, trace, outcome):
     data = dict(native_module=probe.CUDA_MODULE, options={'f': 2, 'g': True, 'gmode': 0, 't': 1},
-                synchronized=True, address_limit_bytes=12 * probe.GIB,
+                synchronized=True, address_limit_bytes=None, container_memory_max_bytes=16 * 1000**3,
                 file_limit_bytes=probe.MAX_FILE, rss_peak_bytes=probe.GIB,
                 device=dict(total_bytes=8 * probe.GIB, ordinal=0, uuid='fake-device'))
     data['kernel_trace' if replay else 'allocation_trace'] = trace
@@ -140,6 +158,28 @@ def test_cuda_requires_replay_proof_and_accepts_optional_allocation_telemetry(re
             probe.verify_attempt(data, 'cuda', 16 * probe.GIB, replay=replay)
     else:
         probe.verify_attempt(data, 'cuda', 16 * probe.GIB, replay=replay)
+
+
+def test_cuda_child_inherits_address_space_and_keeps_output_bounds(tmp_path, monkeypatch, capsys):
+    (tmp_path / 'request.json').write_text('{}')
+    configure = Mock()
+    monkeypatch.setattr(probe.resource, 'setrlimit', configure)
+    monkeypatch.setattr(probe.resource, 'getrlimit', Mock(side_effect=lambda limit: {
+        probe.resource.RLIMIT_AS: (probe.resource.RLIM_INFINITY,) * 2,
+        probe.resource.RLIMIT_FSIZE: (probe.MAX_FILE,) * 2,
+    }.get(limit, (0, 0))))
+    monkeypatch.setattr(probe, 'cuda_memory_snapshot', Mock(return_value={'status': 'observed', 'free_bytes': 0}))
+    monkeypatch.setattr(probe, 'start_kernel_trace', Mock(side_effect=ValueError('missing_device_proof')))
+
+    probe.child(SimpleNamespace(child='cuda', replay=True, child_dir=tmp_path))
+
+    assert configure.call_args_list == [
+        ((probe.resource.RLIMIT_FSIZE, (probe.MAX_FILE,) * 2),),
+        ((probe.resource.RLIMIT_CORE, (0, 0)),),
+    ]
+    proof = json.loads(capsys.readouterr().out)
+    assert proof['memory_rlimits_bytes']['AS'] == [None, None]
+    assert proof['vram_snapshot_before']['free_bytes'] == 0
 
 
 def test_missing_or_failed_pair_cannot_qualify():
@@ -168,28 +208,33 @@ def test_cell_keeps_timings_only_for_valid_sampling_pairs(tmp_path, monkeypatch,
     def invoke_fixture(args, request, directory, arm, *, replay=False):
         if fault == 'late_resource' and arm == 'cuda' and not replay:
             return None, {'status': 'resource_refusal', 'arm': arm, 'replay': replay}
-        module = 'other' if fault == 'cpu_identity' and arm == 'cpu' and not args.freeze else 'frozen'
+        module = 'qsim_avx512' if args.freeze else 'qsim_avx2'
+        if fault == 'cpu_identity' and arm == 'cpu' and not args.freeze:
+            module = 'qsim_basic'
         return np.zeros((request['shots'], 8), dtype=np.uint8), dict(
             status='passed', arm=arm, replay=replay, artifact_sha256='same', summary_sha256='same',
             proof=dict(native_sha256=None, native_module=module, device=dict(uuid='fake')), fresh_seconds=.1)
 
     monkeypatch.setattr(probe, 'invoke', invoke_fixture)
     reference = tmp_path / 'reference'
-    config = dict(host_bytes=16 * 1000**3, timeout=120)
+    config = dict(host_bytes=16 * 1000**3)
     assert probe.run(SimpleNamespace(freeze=True, receipt=reference, **config)) == 0
     if fault == 'distribution':
         monkeypatch.setattr(probe, 'qualify',
                             lambda *a, **kw: dict(status='distribution_failure', complete_pairs=1))
     screen = tmp_path / 'screen'
-    assert probe.run(SimpleNamespace(freeze=False, receipt=screen, reference=reference,
-                                     **config)) == int(status != 'passed')
+    assert probe.run(SimpleNamespace(freeze=False, receipt=screen, **config)) == int(status != 'passed')
     events = [json.loads(line) for line in (screen / 'receipt.jsonl').read_text().splitlines()]
+    attempts = [r for r in events if r['kind'] == 'attempt']
+    first = attempts.pop(0)
+    assert first['arm'] == 'production'
+    assert first['proof']['native_module'] == 'qsim_avx2'
     if fault == 'late_resource':
-        assert [r['status'] for r in events if r['kind'] == 'attempt'] == [
+        assert [r['status'] for r in attempts] == [
             'passed', 'passed', 'resource_refusal',
         ]
     elif fault == 'cpu_identity':
-        assert [r['status'] for r in events if r['kind'] == 'attempt'] == ['passed', 'process_identity']
+        assert [r['status'] for r in attempts] == ['passed', 'process_identity']
     cell = next(r for r in events if r['kind'] == 'cell')
     assert cell['complete_pairs'] == complete
     assert cell['status'] == status
@@ -242,7 +287,7 @@ print('native shutdown message')
 sys.exit(1)
 """)
     monkeypatch.setattr(probe, '__file__', str(child))
-    args = SimpleNamespace(stop_at=None, timeout=120, case_id=2, host_bytes=16 * probe.GIB)
+    args = SimpleNamespace(case_id=2, host_bytes=16 * probe.GIB)
     arm = 'cpu' if phase in {'constructor', 'native_run'} else 'cuda'
     rows, attempt = probe.invoke(args, probe.request_for(2, 0), tmp_path / 'attempt', arm, replay=arm == 'cuda')
     assert rows is None

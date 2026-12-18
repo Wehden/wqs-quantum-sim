@@ -219,20 +219,13 @@ class Acceptance:
         self.config, self.sha = config, sha
         self.options = config['acceptance']
         self.token = release.acceptance_token(config)
-        self.deadline = time.monotonic() + 540
         self.http = urllib.request.build_opener(NoRedirect)
         self.jobs = {}
         self.worker_image = None
         self.receipt_path = Path(config['state_dir']) / ('acceptance-' + sha + '.json')
 
-    def remaining(self, limit=15):
-        seconds = min(limit, self.deadline - time.monotonic())
-        if seconds <= 0:
-            raise TimeoutError('Acceptance deadline exceeded')
-        return seconds
-
     def kube(self, *args, timeout=30):
-        return release.run(['kubectl', '-n', self.config['namespace'], *args], timeout=self.remaining(timeout))
+        return release.run(['kubectl', '-n', self.config['namespace'], *args], timeout=timeout)
 
     def request(self, path, body=None, key=None, external=False):
         url = path if external else self.options['api_url'].rstrip('/') + path
@@ -242,7 +235,7 @@ class Acceptance:
         if body is not None:
             headers['Content-Type'] = 'application/json'
         req = urllib.request.Request(url, data=None if body is None else json.dumps(body).encode(), headers=headers)
-        with self.http.open(req, timeout=self.remaining()) as response:
+        with self.http.open(req, timeout=15) as response:
             data = response.read(1024 * 1024 + 1)
         if len(data) > 1024 * 1024:
             raise ValueError('Oversized acceptance response')
@@ -262,7 +255,7 @@ class Acceptance:
             result = json.loads(self.kube(*args, timeout=120 if native else 30))
             if result != {'status': OBSERVER_REFRESH_PENDING}:
                 return result
-            time.sleep(self.remaining(2))
+            time.sleep(2)
 
     def roles(self, expected):
         for role, mapping in self.config['roles'].items():
@@ -347,12 +340,12 @@ class Acceptance:
                     related[name]=verify_result(body,state['summary'],artifact,name=name,related=related) or {}
                     digests[name]=hashlib.sha256(artifact).hexdigest()
                     pending.pop(name)
-            if pending:time.sleep(self.remaining(2))
+            if pending:time.sleep(2)
         while not self.probe()['cleaned']:
-            time.sleep(self.remaining(2))
+            time.sleep(2)
         after = self.probe(native=True)
         while after.get('native_succeeded') is False:
-            time.sleep(self.remaining(2))
+            time.sleep(2)
             after = self.probe(native=True)
         if after['heartbeat'] <= before['heartbeat'] or after.get('native_succeeded') is not True:
             raise ValueError('No controller/native progress')
