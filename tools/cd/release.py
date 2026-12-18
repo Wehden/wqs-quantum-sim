@@ -263,11 +263,7 @@ class Deployer:
         return state['pending'] == 0
 
     def wait_drain(self, sha):
-        # This limits deployment waiting, never the lifetime of a simulation.
-        until = time.monotonic() + 900
         while not self.drained(sha):
-            if time.monotonic() >= until:
-                raise TimeoutError('Drain incomplete; preserve jobs and maintenance hold')
             time.sleep(5)
 
     def publish(self, root, records, sha):
@@ -341,9 +337,9 @@ class Deployer:
         role = self.config['roles']['controller']
         result = json.loads(self.kube(
             'exec', 'deployment/' + role['deployment'], '-c', role['container'], '--',
-            'timeout', '--kill-after=10s', '630s', 'python', '-m', 'qsim.held_cuda',
+            'python', '-m', 'qsim.held_cuda',
             '--sha', sha, '--owner', self.config['smoke_owner'], '--image', image,
-            '--native-sha', native_sha, '--catalog-sha', preflight['catalog_sha256'], timeout=660,
+            '--native-sha', native_sha, '--catalog-sha', preflight['catalog_sha256'], timeout=None,
         ))
         verify_cuda_acceptance(result, sha, self.config['smoke_owner'], image, native_sha)
         if result.get('catalog_sha256') != preflight['catalog_sha256']:
@@ -421,7 +417,7 @@ class Deployer:
                     self.wait_drain(sha)
                     receipt['status'] = 'deploying'
                     write_record(receipt_path, receipt)
-                verification = json.loads(run(self.config['verify_command'], 600, env=evidence_env))
+                verification = json.loads(run(self.config['verify_command'], None, env=evidence_env))
                 verify_acceptance(verification, sha, worker_image=receipt['images']['worker'], smoke_owner=self.config['smoke_owner'])
                 receipt['acceptance'] = verification
                 self.wait_drain(sha)

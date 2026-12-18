@@ -66,17 +66,36 @@ def test_both_cuda_paths_submit_unordered_compatible_accelerators():
     assert spec['automountServiceAccountToken'] is False
     assert spec['containers'][0]['resources']['requests'] == {'ephemeral-storage': '30G'}
     assert 'nodeSelector' not in spec and '--held-release' in config['run']
+    assert 'timeout' not in config['run']
+    assert 'provision_timeout' not in config['config']['kubernetes']
 
     passthrough = SimpleNamespace(Task=SimpleNamespace(from_yaml_config=lambda payload: payload))
     staging = StageSky(passthrough, 'cuda').from_yaml_config(
         {'resources': {'infra': 'k8s/context', 'cpus': 2, 'memory': 4, 'image_id': 'docker:' + IMAGE}}
     )
     assert staging['resources'] == resources
+    assert 'timeout' not in staging['run']
+    assert 'provision_timeout' not in staging['config']['kubernetes']
     assert staging['config']['kubernetes']['pod_config']['spec']['containers'][0]['resources'] == (
         spec['containers'][0]['resources']
     )
     with pytest.raises(ValueError):
         held_cuda.task_config(IMAGE, 'runpod')
+
+
+@pytest.mark.parametrize('ending', ['SUCCEEDED', 'FAILED_SETUP', 'CANCELLED'])
+def test_native_result_waits_for_terminal_sky_status(monkeypatch, ending):
+    from types import SimpleNamespace
+
+    states = iter(['INIT', 'PENDING', 'SETTING_UP', 'RUNNING', ending])
+    pauses = []
+    monkeypatch.setattr(held_cuda, 'wait_request', lambda *_: 'SUCCEEDED')
+    monkeypatch.setattr(held_cuda.time, 'sleep', pauses.append)
+    sky = SimpleNamespace(queue=lambda *_, **__: 'read',
+                          get=lambda _: [{'job_id': 7, 'status': next(states)}])
+
+    assert held_cuda.native_result(sky, 'worker', 7)['status'] == ending
+    assert len(pauses) == 4
 
 
 def test_held_verifier_checks_smoke_identity_before_any_sky_operation(monkeypatch, tmp_path):

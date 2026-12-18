@@ -447,6 +447,32 @@ cases were unreached. This run provides no qualifying CPU/CUDA timing or
 process VRAM peak. The next screen needs a frozen reference for the CPU
 backend selected by the worker.
 
+### December 6 worker-local reference screen
+
+The pinned image passed CPU preparation for all 11 inputs. The harness
+generated each live reference with the production CPU path on the assigned
+worker, keeping the reference outside the timed pair. SkyPilot selected an
+RTX 5060 Ti from the same four compatible GPU alternatives.
+
+The deterministic reference used `qsim_avx2` and returned all 256 expected
+`10010000` samples. The CUDA replay stopped during CUDA device
+initialization or discovery with driver status 2
+(`CUDA_ERROR_OUT_OF_MEMORY`). The receipt does not identify the specific
+driver call or the source of the memory error. No timed arm ran, so there
+were zero qualifying pairs and no sampling latency or VRAM peak. SkyPilot
+confirmed retirement about 352 seconds after submission.
+
+### December 9 CUDA initialization diagnosis
+
+The worker-local AVX2 reference passed, and `cuInit(0)` returned
+`CUDA_ERROR_OUT_OF_MEMORY` on an RTX 5060 Ti. The worker reported about
+15.4 GiB free VRAM. A separate A/B on one SkyPilot worker used the same
+image and the same 16,000,000,000-byte container memory limit. Both fresh
+children with the 12 GiB address-space cap failed at `cuInit(0)`. Both
+children without that cap initialized CUDA successfully. Free VRAM stayed
+at 15,767 MiB across the four attempts. This comparison verified CUDA
+initialization. It yielded zero qualified sampling pairs.
+
 ## Remaining GPU measurements
 
 The frozen 28-qubit, depth-60 qsim circuit completed one local CPU reference

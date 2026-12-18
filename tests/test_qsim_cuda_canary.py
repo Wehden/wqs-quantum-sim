@@ -1,8 +1,10 @@
 import json
 import sqlite3
+from threading import Event
 import time
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from qsim import qsim_cuda_canary as canary
@@ -82,3 +84,25 @@ def test_timing_dispatch_defers_second_job_while_worker_is_occupied():
         db.execute("UPDATE worker_pool SET job_id=NULL,released=?", (time.time(),))
         assert study.advance("second", "driver") is True
         assert advanced == [("driver", row)]
+
+
+def test_timing_sse_recovers_from_read_inactivity_after_last_complete_event():
+    class InterruptedStream(httpx.SyncByteStream):
+        def __iter__(self):
+            yield b'id: 1\ndata: {"status":"QUEUED"}\n\nid: 2\n'
+            raise httpx.ReadTimeout("idle stream")
+
+    def reply(request):
+        assert request.extensions["timeout"]["read"] == 30
+        if request.headers["Last-Event-ID"] == "0":
+            return httpx.Response(200, stream=InterruptedStream())
+        assert request.headers["Last-Event-ID"] == "1"
+        return httpx.Response(200, content=b'id: 2\ndata: {"status":"SUCCEEDED"}\n\n')
+
+    study = Study.__new__(Study)
+    stopped = Event()
+    with httpx.Client(base_url="http://timing.example", transport=httpx.MockTransport(reply)) as api:
+        study.api = api
+        first, = study.event_frames("job", 0, stopped)
+        assert first == (1, {"status": "QUEUED"})
+        assert list(study.event_frames("job", first[0], stopped)) == [(2, {"status": "SUCCEEDED"})]
