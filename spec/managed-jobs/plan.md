@@ -1,0 +1,113 @@
+# SkyPilot Managed Jobs for WQS
+
+The WQS dispatcher starts clusters with `sky.launch` and submits to idle
+workers with `sky.exec`. The held CUDA verifier starts its own cluster.
+Those paths persist a cluster name and a cluster-local job ID. Managed Jobs
+give WQS a controller-level job ID and move allocation lifecycle ownership
+to SkyPilot. [Current dispatcher](../../qsim/controller.py) ·
+[Held verifier](../../qsim/held_cuda.py) ·
+[SkyPilot Managed Jobs](https://docs.skypilot.ai/en/stable/examples/managed-jobs.html)
+
+Discovery already uses Managed Jobs. A read-only check on December 17
+retrieved jobs 279, 280 and 284 using the WQS lockfile's SkyPilot 0.14.3 client
+against the existing 0.13.0 server. The queue returned terminal states,
+end timestamps and durations. This verifies cross-version queue reads.
+
+The synthetic CPU worker in Managed Job 285 confirmed that the same client
+can submit with detached JSON output and receive a single managed ID. The
+worker verified the test secret. The literal value was absent from the
+retained task, CLI streams, job row and logs. SkyPilot recorded success in
+5.27 seconds of job time. Job 286 reported `FAILED` after the deliberate
+application error, with zero recoveries. SkyPilot accepted cancellation of
+job 287 after its queued identity was observed and recorded `CANCELLED`.
+No owned pods remained for any of the three jobs. Controller logs reported
+53.75 and 46.61 seconds of cluster launch for the success and failure
+cases.
+
+The terminal queue row had a duration and end timestamp. Its start timestamp
+and allocation fields were empty. Capture assigned resources and actual
+image identity while the allocation exists, or use a retained controller
+record that binds both to the managed ID. Require that proof for release
+acceptance.
+
+Managed Job 288 ran the current CPU worker image against a disposable WQS
+API. The normal worker fetched its authenticated request and returned a
+32-by-2 OpenQASM 2 sampling artifact. Every shot matched the expected bits.
+The API replayed the same logical ID before and after completion. A pod
+label scoped to the test gave one live placement record, and the runtime
+image ID matched the submitted digest. SkyPilot measured 10.93 seconds
+for the job. API submission through result verification and cleanup
+took 82.95 seconds. The operator drove the CLI in this probe. Automatic
+dispatch and a comparable latency study remain TASK-043 and TASK-045 work.
+
+## Requirements
+
+| ID | Requirement | Acceptance evidence |
+| --- | --- | --- |
+| MJ-001 | When WQS starts a new managed execution, it shall submit one immutable task through `sky jobs launch` on the configured SkyPilot authority. The task shall carry the admitted image digest and resources. | The installed client sends the expected command and task. The controller queue confirms one matching job ID, name, workspace and owner. The worker proves the expected image and profile. |
+| MJ-002 | When submission or observation is interrupted, WQS shall reconcile the original execution intent and keep ownership across restart. | Loss of the response, delayed queue visibility and dispatcher restart each yield one logical WQS job and one owned managed execution. An ambiguous match remains pending reconciliation. |
+| MJ-003 | When execution completes, WQS shall reconcile SkyPilot terminal status with the validated callback and record allocation cleanup. | A completed managed job with an accepted result passes. Missing or rejected artifacts, native failure and cancellation have distinct outcomes. Recovery and duplicated callbacks preserve the existing result and ownership guarantees. |
+| MJ-004 | When a release changes the dispatcher, it shall retain the protected backup, held admission, exact-image worker and native acceptance checks. | The existing 21 CPU cases produce verified managed IDs and cleanup receipts. Adoption and rollback tests prove that both old and new dispatch records retain an owner. Any requested GPU canary remains the fixed verifier case. |
+| MJ-005 | When the controller or observer loses contact with SkyPilot, it shall keep the service responsive and preserve the execution record. | A stalled request, queue error or disconnected SSE client leaves the logical job available for reconciliation. SkyPilot's terminal status determines execution duration. |
+
+## Design
+
+Persist the execution mode with each dispatch record. Add the managed job
+name and ID alongside the existing cluster fields. Bind the name to the
+WQS job and service instance, using the installed CLI's allowed name
+length. Commit the submission intent before the CLI call. Keep the public
+job ID and its callback token through SkyPilot recovery. The immutable
+task uses the existing execution profile and callback protocol.
+
+Use detached `--output json` job IDs and `--secret` with the per-job
+callback token inherited from the environment. The command line carries the
+variable name. Retain the synthetic job's redaction checks for the production
+integration.
+Apply the existing controller identity and workspace. If the client cannot
+obtain a unique ID, reconcile by the persisted name and scope before
+taking another action. Absence during an outage or retention gap leaves the
+original intent pending.
+
+Keep remote observations outside SQLite transactions and share queue reads
+across dispatcher work. Store the ID and latest normalized native state for
+the observer, release probe and admin read models. Authenticate callbacks and
+reuse the stored artifact checks. Confirm retirement from the exact owned
+allocation evidence after a terminal job. A stale observation or a missing
+queue row cannot verify retirement. Distinguish transport inactivity from
+execution duration and preserve SSE cursors on reconnect.
+
+Preserve legacy rows and their cleanup path while they drain. Hold new
+admissions through the existing release procedure during cutover. Route new
+execution intents through the managed path after the controller and observer
+can interpret those rows. A rollback restores the old dispatcher only after
+managed work is settled or a compatible reconciler is still available.
+Use the existing backup and release receipts for both directions.
+
+Capture queue, setup, execution and result-delivery timings against the
+current cold and ready-worker evidence. The first isolated acceptance uses
+individual managed jobs. Evaluate SkyPilot-managed pools if provisioning
+cost dominates representative API latency. Workload code continues using
+the configured resource profile and SkyPilot placement. A separate review
+covers any added pool, resource profile or public GPU routing. [SkyPilot worker pools](https://docs.skypilot.ai/en/stable/examples/pools.html)
+
+## Task sequence
+
+| Task | Deliverable | Verification and owning paths |
+| --- | --- | --- |
+| TASK-041 | Finish the lifecycle reconciliation from #105 and #106 on current main. | Worker-selected references, SSE reconnection and the existing #111 VRAM boundary pass in focused tests and required CI. Own the existing harness, canary and release paths in [#114](https://github.com/Wehden/wqs-quantum-sim/pull/114). |
+| TASK-042 | Verify the installed Managed Jobs CLI and worker callback contract in an isolated service. | Jobs 285–287 cover CLI identity, terminal outcomes, secret delivery and cleanup. Job 288 covers the normal WQS result callback, API replay, live image identity and a cold latency observation. |
+| TASK-043 | Implement submission and restart reconciliation with additive dispatch state. | Test old schema migration, one submission per logical job, lost responses, delayed and duplicate queue matches, callback replay, ownership and cancellation. Own `qsim/controller.py`, `qsim/store.py` and their focused tests. |
+| TASK-044 | Integrate observation, held canary and release verification. | Exercise current and legacy records through the observer, release probe and admin read models. Migrate the held CUDA launch and verify managed ownership, image, result and allocation retirement. Own the observer, held verifier, release probe and their acceptance tests. |
+| TASK-045 | Qualify and cut over under the existing release hold. | Exact-image CI, encrypted backup creation and readback, all 21 CPU acceptance cases, cleanup for each owned managed ID, and rollback rehearsal. Compare cold and ready API timings and verify the release receipt before reopening admission. |
+
+TASK-042 and TASK-041 can proceed independently. TASK-043 uses the verified
+CLI and queue contract. TASK-044 receives the frozen dispatch schema before
+integration. TASK-045 needs both implementations, their joined acceptance
+results and review of this deployment design.
+
+## Definition of done
+
+- [ ] Submit and reconcile using the configured SkyPilot Managed Jobs authority.
+- [ ] Pass isolated tests for native failure, lost responses, restarts, cancellation and legacy rows.
+- [ ] Complete packaged-image and live release acceptance, including the owned allocation receipts.
+- [ ] Record measured latency and the cutover and backout evidence in the release ledger.
