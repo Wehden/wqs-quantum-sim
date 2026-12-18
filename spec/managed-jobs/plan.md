@@ -22,14 +22,23 @@ application error, with zero recoveries. SkyPilot accepted cancellation of
 job 287 after its queued identity was observed and recorded `CANCELLED`.
 No owned pods remained for any of the three jobs. Controller logs reported
 53.75 and 46.61 seconds of cluster launch for the success and failure
-cases. These are CLI compatibility measurements. The isolated WQS API
-still needs a latency comparison and callback test.
+cases.
 
 The terminal queue row had a duration and end timestamp. Its start timestamp
 and allocation fields were empty. Capture assigned resources and actual
 image identity while the allocation exists, or use a retained controller
 record that binds both to the managed ID. Require that proof for release
 acceptance.
+
+Managed Job 288 ran the current CPU worker image against a disposable WQS
+API. The normal worker fetched its authenticated request and returned a
+32-by-2 OpenQASM 2 sampling artifact. Every shot matched the expected bits.
+The API replayed the same logical ID before and after completion. A pod
+label scoped to the test gave one live placement record, and the runtime
+image ID matched the submitted digest. SkyPilot measured 10.93 seconds
+for the job. API submission through result verification and cleanup
+took 82.95 seconds. The operator drove the CLI in this probe. Automatic
+dispatch and a comparable latency study remain TASK-043 and TASK-045 work.
 
 ## Requirements
 
@@ -86,7 +95,7 @@ covers any added pool, resource profile or public GPU routing. [SkyPilot worker 
 | Task | Deliverable | Verification and owning paths |
 | --- | --- | --- |
 | TASK-041 | Finish the lifecycle reconciliation from #105 and #106 on current main. | Worker-selected references, SSE reconnection and the existing #111 VRAM boundary pass in focused tests and required CI. Own the existing harness, canary and release paths in [#114](https://github.com/Wehden/wqs-quantum-sim/pull/114). |
-| TASK-042 | Verify the installed Managed Jobs CLI and controller contract in an isolated service. | Jobs 285–287 cover CLI identity, terminal outcomes, secret delivery and cleanup. Complete the matching WQS callback and API latency trials with disposable state and synthetic data. |
+| TASK-042 | Verify the installed Managed Jobs CLI and worker callback contract in an isolated service. | Jobs 285–287 cover CLI identity, terminal outcomes, secret delivery and cleanup. Job 288 covers the normal WQS result callback, API replay, live image identity and a cold latency observation. |
 | TASK-043 | Implement submission and restart reconciliation with additive dispatch state. | Test old schema migration, one submission per logical job, lost responses, delayed and duplicate queue matches, callback replay, ownership and cancellation. Own `qsim/controller.py`, `qsim/store.py` and their focused tests. |
 | TASK-044 | Integrate observation, held canary and release verification. | Exercise current and legacy records through the observer, release probe and admin read models. Migrate the held CUDA launch and verify managed ownership, image, result and allocation retirement. Own the observer, held verifier, release probe and their acceptance tests. |
 | TASK-045 | Qualify and cut over under the existing release hold. | Exact-image CI, encrypted backup creation and readback, all 21 CPU acceptance cases, cleanup for each owned managed ID, and rollback rehearsal. Compare cold and ready API timings and verify the release receipt before reopening admission. |
