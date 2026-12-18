@@ -20,7 +20,7 @@ retained task, CLI streams, job row and logs. SkyPilot recorded success in
 5.27 seconds of job time. Job 286 reported `FAILED` after the deliberate
 application error, with zero recoveries. SkyPilot accepted cancellation of
 job 287 after its queued identity was observed and recorded `CANCELLED`.
-The three owned pods were absent on readback. Controller logs reported
+No owned pods remained for any of the three jobs. Controller logs reported
 53.75 and 46.61 seconds of cluster launch for the success and failure
 cases. These are CLI compatibility measurements. The isolated WQS API
 still needs a latency comparison and callback test.
