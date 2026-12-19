@@ -6,7 +6,13 @@ import logging
 import os
 import re
 import shutil
+import subprocess
+import tempfile
 import time
+from collections import defaultdict
+from pathlib import Path
+from threading import Thread
+from urllib.parse import urlsplit
 from . import settings, store
 
 log = logging.getLogger("qsim.controller")
@@ -80,6 +86,237 @@ def task_config(row):
                          'OPENBLAS_NUM_THREADS,OMP_NUM_THREADS '
                          '/opt/qsim-venv/bin/python -m qsim.worker')
     return config
+
+
+MANAGED_FAILURES = {
+    'FAILED': 'SkyPilot managed job failed',
+    'FAILED_SETUP': 'SkyPilot managed job setup failed',
+    'FAILED_PRECHECKS': 'SkyPilot managed job prechecks failed',
+    'FAILED_NO_RESOURCE': 'SkyPilot could not place the managed job',
+    'FAILED_CONTROLLER': 'SkyPilot managed job controller failed',
+}
+MANAGED_TERMINAL = {'SUCCEEDED', 'CANCELLED', *MANAGED_FAILURES}
+MANAGED_ACTIVE = {
+    'PENDING', 'SUBMITTED', 'STARTING', 'RUNNING', 'RECOVERING', 'WINDING_DOWN', 'CANCELLING',
+}
+
+
+def _valid_managed_id(job_id):
+    return type(job_id) is int and 0 < job_id < 2**63
+
+
+class ManagedCLI:
+    """Invoke the installed CLI under the existing controller identity."""
+
+    def __init__(self, endpoint, workspace, owner, instance):
+        target = urlsplit(endpoint)
+        if target.scheme not in ('http', 'https') or not target.hostname:
+            raise ValueError('Managed Jobs requires a configured SkyPilot API server')
+        if not re.fullmatch(r'[A-Za-z0-9_-]+', workspace) or not instance or not owner:
+            raise ValueError('Managed Jobs requires a workspace and service identity')
+        self.endpoint = endpoint
+        self.workspace = workspace
+        self.owner = owner
+        # An authenticated endpoint can include a password. Persist only a scope fingerprint.
+        authority = (target.scheme, target.hostname, target.port, target.path.rstrip('/'), target.username)
+        self.scope = _profile_fingerprint((authority, workspace, owner, instance))
+
+    def _invoke(self, action, *args, token=None):
+        env = os.environ.copy()
+        env['SKYPILOT_API_SERVER_ENDPOINT'] = self.endpoint
+        env['SKYPILOT_USER_ID'] = self.owner
+        env.pop('QSIM_JOB_TOKEN', None)
+        if token is not None:
+            env['QSIM_JOB_TOKEN'] = token
+        return subprocess.run(
+            ['sky', 'jobs', action, '--config', f'active_workspace={self.workspace}', *args],
+            env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, check=True,
+        ).stdout
+
+    def submit(self, name, task, token):
+        with tempfile.TemporaryDirectory(prefix='wqs-managed-') as directory:
+            path = Path(directory) / 'task.yaml'
+            path.write_text(task)
+            response = json.loads(self._invoke(
+                'launch', '--yes', '--detach-run', '--output', 'json', '--name', name,
+                '--secret', 'QSIM_JOB_TOKEN', str(path), token=token,
+            ))
+        ids = response.get('job_ids') if isinstance(response, dict) else None
+        if not isinstance(ids, list) or len(ids) != 1 or not _valid_managed_id(ids[0]):
+            raise ValueError('Managed Jobs launch did not acknowledge exactly one ID')
+        return ids[0]
+
+    def queue(self):
+        # --all removes the display limit. The CLI's default is owner-scoped.
+        rows = json.loads(self._invoke('queue', '--all', '--output', 'json'))
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            raise ValueError('Invalid Managed Jobs queue response')
+        return rows
+
+    def cancel(self, job_id):
+        self._invoke('cancel', '--yes', str(job_id))
+
+
+def _managed_config():
+    instance = os.environ.get('QSIM_MANAGED_INSTANCE')
+    if not instance:
+        return None
+    from sky.server import common
+    from sky.skypilot_config import get_active_workspace
+    from sky.utils.common_utils import get_user_hash
+
+    endpoint = common.get_server_url()
+    if common.is_api_server_local(endpoint):
+        raise ValueError('Managed Jobs requires a remote SkyPilot API server')
+    workspace = os.environ.get('QSIM_MANAGED_WORKSPACE') or get_active_workspace()
+    return ManagedCLI(endpoint, workspace, get_user_hash(), instance)
+
+
+def _unclaimed_dispatch(row):
+    return (row['method'] == 'launch'
+            and not any(row[key] for key in (
+                'launch_id', 'down_id', 'cancel_id', 'intent', 'cluster', 'retry_pending',
+                'native_check_id', 'native_job_id', 'retry_after',
+            )))
+
+
+def submit_managed(cli, row):
+    task = task_config(row)
+    if not re.fullmatch(r'docker:[^\s@]+@sha256:[0-9a-f]{64}', task['resources']['image_id']):
+        raise ValueError('Managed Jobs requires an immutable worker image')
+    token = task['envs'].pop('QSIM_JOB_TOKEN')
+    name = 'wqs-' + _profile_fingerprint((cli.scope, row['id'], row['owner']))[:24]
+    task['name'] = name
+    payload = json.dumps(task, sort_keys=True, allow_nan=False)
+    task_digest = hashlib.sha256(payload.encode()).hexdigest()
+    now = time.time()
+    with store.connect() as db:
+        db.execute('BEGIN IMMEDIATE')
+        fresh = db.execute('SELECT jobs.status, job_dispatch.* FROM jobs '
+                           'JOIN job_dispatch ON jobs.id=job_dispatch.job_id WHERE jobs.id=?',
+                           (row['id'],)).fetchone()
+        if fresh is None or fresh['status'] != 'QUEUED' or not _unclaimed_dispatch(fresh):
+            return
+        db.execute("UPDATE jobs SET status='LAUNCHING', started=?, updated=? WHERE id=?",
+                   (now, now, row['id']))
+        db.execute("UPDATE job_dispatch SET method='managed', intent='managed_launch', intent_at=?, "
+                   "managed_name=?, managed_scope=?, managed_image=?, managed_task_digest=? WHERE job_id=?",
+                   (now, name, cli.scope, task['resources']['image_id'].removeprefix('docker:'),
+                    task_digest, row['id']))
+    # From this point onward any interruption can leave a real remote job.
+    managed_id = cli.submit(name, payload, token)
+    with store.connect() as db:
+        db.execute("UPDATE job_dispatch SET managed_id=? WHERE job_id=? AND managed_id IS NULL",
+                   (managed_id, row['id']))
+
+
+def _owned_native_row(cli, row, by_name, by_id):
+    if row['managed_scope'] != cli.scope:
+        return None
+    matches = by_name.get(row['managed_name'], ())
+    if len(matches) != 1:
+        return None
+    native = matches[0]
+    managed_id = native.get('job_id')
+    state = native.get('status')
+    workspaces = [native[key] for key in ('workspace', 'workspace_name') if native.get(key) is not None]
+    if (not _valid_managed_id(managed_id) or len(by_id[managed_id]) != 1
+            or row['managed_id'] not in (None, managed_id)
+            or not workspaces or any(workspace != cli.workspace for workspace in workspaces)
+            or native.get('user_hash') not in (None, cli.owner)
+            or type(native.get('task_id')) is not int or native['task_id'] != 0
+            or native.get('is_job_group') not in (None, False)
+            or native.get('parent_job_id') is not None or native.get('is_primary_in_job_group') is not None
+            or not isinstance(state, str) or state not in MANAGED_TERMINAL | MANAGED_ACTIVE):
+        return None
+    return native
+
+
+def _record_managed_observation(row, managed_id, state):
+    """Reconcile native terminal status atomically with the callback result."""
+    now = time.time()
+    with store.connect() as db:
+        changed = db.execute(
+            "UPDATE job_dispatch SET managed_id=?, managed_status=?, managed_observed_at=?, intent=NULL "
+            "WHERE job_id=? AND managed_scope=? AND (managed_id IS NULL OR managed_id=?)",
+            (managed_id, state, now, row['id'], row['managed_scope'], managed_id),
+        ).rowcount
+        if not changed:
+            return False
+        if state in MANAGED_TERMINAL:
+            outcome = 'CANCELLED' if state == 'CANCELLED' else 'FAILED'
+            error = MANAGED_FAILURES.get(state)
+            if state == 'SUCCEEDED':
+                error = 'SkyPilot managed job ended without a committed result'
+            db.execute("UPDATE jobs SET status=?, error=?, updated=? WHERE id=? "
+                       "AND status NOT IN ('SUCCEEDED','FAILED','CANCELLED')",
+                       (outcome, error, now, row['id']))
+        elif state == 'RUNNING':
+            db.execute("UPDATE jobs SET status='RUNNING', updated=? WHERE id=? AND status='LAUNCHING'",
+                       (now, row['id']))
+        job = db.execute('SELECT status FROM jobs WHERE id=?', (row['id'],)).fetchone()
+        return job is not None and job['status'] == 'CANCELLED' and state in MANAGED_ACTIVE - {'CANCELLING'}
+
+
+def reconcile_managed(cli, rows):
+    by_name, by_id = defaultdict(list), defaultdict(list)
+    for native in cli.queue():
+        if isinstance(native.get('job_name'), str):
+            by_name[native['job_name']].append(native)
+        if _valid_managed_id(native.get('job_id')):
+            by_id[native['job_id']].append(native)
+    for row in rows:
+        native = _owned_native_row(cli, row, by_name, by_id)
+        if native is None:
+            continue
+        try:
+            managed_id, state = native['job_id'], native['status']
+            if _record_managed_observation(row, managed_id, state):
+                cli.cancel(managed_id)
+        except Exception as exc:
+            log.warning('Managed job reconciliation pending for %s (%s)', row['id'], type(exc).__name__)
+
+
+class ManagedDispatcher:
+    """Keep detached submission and queue observation off the heartbeat loop."""
+
+    def __init__(self, cli):
+        self.cli = cli
+        self.submission = None
+        self.observation = None
+        self.submitting_id = None
+
+    def _submit(self, rows):
+        for row in rows:
+            self.submitting_id = row['id']
+            try:
+                submit_managed(self.cli, row)
+            except Exception as exc:
+                log.warning('Managed job submission pending for %s (%s)', row['id'], type(exc).__name__)
+            finally:
+                self.submitting_id = None
+
+    def _observe(self, rows):
+        try:
+            reconcile_managed(self.cli, rows)
+        except Exception as exc:
+            log.warning('Managed job queue unavailable (%s)', type(exc).__name__)
+
+    def tick(self, new, existing):
+        # A stalled CLI call cannot block the heartbeat or the other operation.
+        # These threads limit local client calls, independently of native job capacity.
+        # A live submitter records its acknowledgement before queue adoption can act.
+        submitting_id = self.submitting_id
+        existing = [row for row in existing if row['id'] != submitting_id]
+        for field, operation, rows in (
+            ('observation', self._observe, existing), ('submission', self._submit, new),
+        ):
+            thread = getattr(self, field)
+            if rows and (thread is None or not thread.is_alive()):
+                thread = Thread(target=operation, args=(rows,), daemon=True)
+                setattr(self, field, thread)
+                thread.start()
 
 
 def sky_client():
@@ -217,6 +454,8 @@ def cleanup_job(sky, row):
 
 
 def advance(sky, row):
+    if row['method'] == 'managed':
+        return
     if row['intent']:
         recover_intent(sky, row, row['intent'])
         return
@@ -371,7 +610,7 @@ def retire_worker(sky, row):
         db.execute('UPDATE worker_pool SET retire_down_id=? WHERE cluster=?',(str(request),cluster))
 
 
-def tick():
+def tick(managed=None, *, route_managed=False):
     sky = sky_client()
     with store.connect() as db:
         db.execute('BEGIN IMMEDIATE')
@@ -398,12 +637,29 @@ def tick():
                            (worker['cluster'],))
         except Exception as exc:
             log.warning('Worker retirement pending for %s (%s)',worker['cluster'],type(exc).__name__)
+    new, existing = [], []
     for row in rows:
+        if row['method'] == 'managed':
+            if (managed is not None and row['managed_scope'] == managed.cli.scope
+                    and row['managed_status'] not in MANAGED_TERMINAL):
+                existing.append(row)
+            continue
+        if route_managed and _unclaimed_dispatch(row):
+            if row['status'] == 'QUEUED':
+                new.append(row)
+                continue
+            if row['status'] == 'CANCELLED' and row['started'] is None:
+                with store.connect() as db:
+                    db.execute('UPDATE jobs SET cleaned=1 WHERE id=?', (row['id'],))
+                (settings.DATA / row['id'] / 'callback-token').unlink(missing_ok=True)
+                continue
         try:
             advance(sky, row)
         except Exception as exc:
             # Remote exception messages can contain credentials. Keep logs minimal.
             log.warning('Dispatch reconciliation pending for %s (%s)', row['id'], type(exc).__name__)
+    if managed is not None:
+        managed.tick(new, existing)
 
 
 def main():
@@ -416,9 +672,16 @@ def main():
     # Prevent competing dispatchers even when a process is accidentally started twice.
     with (settings.DATA / "controller.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        mode = os.environ.get('QSIM_DISPATCH_MODE', 'legacy')
+        if mode not in ('legacy', 'managed'):
+            raise ValueError('Unknown QSIM_DISPATCH_MODE')
+        cli = _managed_config()
+        if mode == 'managed' and cli is None:
+            raise ValueError('Managed Jobs requires QSIM_MANAGED_INSTANCE')
+        managed = ManagedDispatcher(cli) if cli is not None else None
         while True:
             try:
-                tick()
+                tick(managed, route_managed=mode == 'managed')
                 (settings.DATA / "controller-heartbeat").write_text(str(time.time()))
             except Exception:
                 log.exception("Dispatcher iteration failed")

@@ -1,5 +1,14 @@
+import base64
+import hashlib
+import io
+import json
+from pathlib import Path
+import sqlite3
+import subprocess
+from threading import Event
 import time
 from types import SimpleNamespace
+import numpy as np
 import pytest
 from qsim import controller, settings, store
 from test_service import client, submit, auth, callback
@@ -340,3 +349,335 @@ def test_retirement_never_adopts_an_unrelated_teardown_ack(client,sky,monkeypatc
     controller.tick()
     assert pool(cluster)['retire_down_id'] is None
     assert pool(cluster)['retire_intent_at'] is not None
+
+
+class ManagedTransport:
+    def __init__(self):
+        self.calls = []
+        self.queue_rows = []
+        self.launch_error = None
+        self.queue_error = None
+        self.launch_output = {'job_ids': [71]}
+        self.on_launch = None
+
+    def __call__(self, args, **kwargs):
+        action = args[2]
+        assert args[:3] == ['sky', 'jobs', action]
+        assert args[3:5] == ['--config', 'active_workspace=default']
+        assert kwargs['env']['SKYPILOT_API_SERVER_ENDPOINT'] == 'https://sky.example.invalid'
+        assert kwargs['env']['SKYPILOT_USER_ID'] == '16b12ac3'
+        assert 'timeout' not in kwargs
+        assert '--all-users' not in args
+        self.calls.append(action)
+        if action == 'launch':
+            self.on_launch(args, kwargs['env'])
+            if self.launch_error:
+                raise self.launch_error
+            return SimpleNamespace(stdout=json.dumps(self.launch_output))
+        assert 'QSIM_JOB_TOKEN' not in kwargs['env']
+        if action == 'queue':
+            assert args[5:] == ['--all', '--output', 'json']
+            if self.queue_error:
+                raise self.queue_error
+            return SimpleNamespace(stdout=json.dumps(self.queue_rows))
+        assert action == 'cancel'
+        assert args[5:] == ['--yes', '71']
+        return SimpleNamespace(stdout='')
+
+
+@pytest.fixture
+def managed_transport(monkeypatch):
+    fake = ManagedTransport()
+    monkeypatch.setattr(controller.subprocess, 'run', fake)
+    monkeypatch.setattr(settings, 'WORKER_IMAGE', 'registry.example.invalid/wqs@sha256:' + 'f' * 64)
+    return fake
+
+
+@pytest.fixture
+def managed_cli():
+    return controller.ManagedCLI('https://sky.example.invalid', 'default', '16b12ac3', 'test-wqs')
+
+
+def managed_tick(cli, *, new=True):
+    """Run both background operations to completion for deterministic assertions."""
+    dispatcher = controller.ManagedDispatcher(cli)
+    controller.tick(dispatcher, route_managed=new)
+    for thread in (dispatcher.observation, dispatcher.submission):
+        if thread is not None:
+            thread.join(5)
+            assert not thread.is_alive()
+
+
+def managed_row(job, **overrides):
+    return {
+        'job_name': dispatch(job)['managed_name'], 'job_id': 71, 'task_id': 0,
+        'workspace': 'default', 'user_hash': None, 'status': 'PENDING', **overrides,
+    }
+
+
+def assert_managed_task(job, args, env):
+    intent = dispatch(job)
+    assert intent['intent'] == 'managed_launch'
+    assert intent['method'] == 'managed'
+    assert args[5:-1] == ['--yes', '--detach-run', '--output', 'json', '--name',
+                         intent['managed_name'], '--secret', 'QSIM_JOB_TOKEN']
+    token = callback(job)['Authorization'].removeprefix('Bearer ')
+    assert env['QSIM_JOB_TOKEN'] == token
+    payload = Path(args[-1]).read_text()
+    assert token not in payload and all(token not in arg for arg in args)
+    assert hashlib.sha256(payload.encode()).hexdigest() == intent['managed_task_digest']
+    image = settings.WORKER_IMAGE
+    assert intent['managed_image'] == image
+    task = json.loads(payload)
+    assert task['resources']['image_id'] == 'docker:' + image
+    assert task['resources']['cpus'] == 2
+    assert task['resources']['memory'] == 4
+    assert task['envs']['QSIM_JOB_URL'].endswith('/internal/jobs/' + job)
+    assert 'QSIM_JOB_TOKEN' not in task['envs']
+    assert 'accelerators' not in task['resources']
+
+
+def test_managed_submit_and_http_replay(client, sky, managed_cli, managed_transport):
+    headers = {**auth(), 'Idempotency-Key': 'one-execution'}
+    request = {'circuit': 'H 0\nM 0', 'seed': 42}
+    job = client.post('/api/jobs', headers=headers, json=request).json()['id']
+    managed_transport.on_launch = lambda args, env: assert_managed_task(job, args, env)
+    managed_tick(managed_cli)
+    assert status(client, job) == 'LAUNCHING'
+    assert dispatch(job)['managed_id'] == 71
+    assert dispatch(job)['managed_status'] is None
+    assert client.post('/api/jobs', headers=headers, json=request).json()['id'] == job
+    managed_transport.queue_rows = [managed_row(job, status='RUNNING')]
+    managed_tick(managed_cli)
+    assert status(client, job) == 'RUNNING'
+    assert dispatch(job)['managed_status'] == 'RUNNING'
+    assert dispatch(job)['managed_observed_at'] is not None
+    assert dispatch(job)['intent'] is None
+    assert managed_transport.calls == ['launch', 'queue']
+    assert not sky.calls
+
+
+@pytest.mark.parametrize('loss', ['process_error', 'bad_ack'])
+def test_managed_restart_after_lost_response_and_delayed_visibility(
+    client, sky, managed_cli, managed_transport, loss, caplog,
+):
+    job = submit(client)
+    secret = callback(job)['Authorization'].removeprefix('Bearer ')
+    managed_transport.on_launch = lambda args, env: assert_managed_task(job, args, env)
+    if loss == 'process_error':
+        managed_transport.launch_error = subprocess.CalledProcessError(1, ['sky'], stderr=secret)
+    else:
+        managed_transport.launch_output = {'job_ids': [71, 72]}
+    managed_tick(managed_cli)
+    assert not dispatch(job)['managed_id']
+    assert dispatch(job)['intent'] == 'managed_launch'
+    assert secret not in caplog.text
+
+    managed_transport.queue_error = OSError('unavailable')
+    managed_tick(managed_cli)
+    managed_transport.queue_error = None
+    managed_tick(managed_cli)
+    assert dispatch(job)['intent'] == 'managed_launch'
+    assert status(client, job) == 'LAUNCHING'
+    managed_transport.queue_rows = [managed_row(job)]
+    managed_tick(managed_cli, new=False)
+    assert dispatch(job)['managed_id'] == 71
+    assert dispatch(job)['intent'] is None
+    assert managed_transport.calls == ['launch', 'queue', 'queue', 'queue']
+    assert not sky.calls
+
+
+@pytest.mark.parametrize('ambiguity', ['name', 'id', 'workspace', 'owner', 'group', 'child', 'ack'])
+def test_managed_ambiguous_queue_cannot_cancel(
+    client, sky, managed_cli, managed_transport, ambiguity,
+):
+    job = submit(client)
+    managed_transport.on_launch = lambda args, env: None
+    managed_tick(managed_cli)
+    assert client.post('/api/jobs/' + job + '/cancel', headers=auth('bob')).status_code == 404
+    assert status(client, job) == 'LAUNCHING'
+    assert client.post('/api/jobs/' + job + '/cancel', headers=auth()).status_code == 202
+    valid = managed_row(job)
+    malformed = {
+        'name': [valid, {**valid, 'job_id': 72}],
+        'id': [valid, {**valid, 'job_name': 'foreign-job'}],
+        'workspace': [{**valid, 'workspace': 'other'}],
+        'owner': [{**valid, 'user_hash': 'other'}],
+        'group': [{**valid, 'is_job_group': True}],
+        'child': [{**valid, 'parent_job_id': 73}],
+        'ack': [{**valid, 'job_id': 72}],
+    }
+    managed_transport.queue_rows = malformed[ambiguity]
+    managed_tick(managed_cli)
+    assert dispatch(job)['managed_status'] is None
+    assert managed_transport.calls == ['launch', 'queue']
+
+    managed_transport.queue_rows = [valid]
+    managed_tick(managed_cli)
+    assert managed_transport.calls == ['launch', 'queue', 'queue', 'cancel']
+    managed_transport.queue_rows = [managed_row(job, status='CANCELLING')]
+    managed_tick(managed_cli)
+    managed_transport.queue_rows = [managed_row(job, status='CANCELLED')]
+    managed_tick(managed_cli)
+    managed_tick(managed_cli)
+    assert dispatch(job)['managed_status'] == 'CANCELLED'
+    assert managed_transport.calls.count('cancel') == 1
+    assert client.delete('/api/jobs/' + job, headers=auth()).status_code == 409
+    assert not sky.calls
+
+
+def test_managed_cancel_after_restart_and_scope_mismatch(client, sky, managed_cli, managed_transport):
+    job = submit(client)
+    managed_transport.on_launch = lambda args, env: None
+    managed_transport.launch_output = {'job_ids': []}
+    managed_tick(managed_cli)
+    client.post('/api/jobs/' + job + '/cancel', headers=auth())
+    managed_transport.queue_rows = [managed_row(job)]
+    other = controller.ManagedCLI(managed_cli.endpoint, managed_cli.workspace, managed_cli.owner, 'other')
+    managed_tick(other, new=False)
+    controller.tick()
+    assert managed_transport.calls == ['launch']
+    managed_tick(managed_cli, new=False)
+    assert dispatch(job)['managed_id'] == 71
+    assert managed_transport.calls == ['launch', 'queue', 'cancel']
+    assert not sky.calls
+
+
+@pytest.mark.parametrize('state,callback_result,expected,error', [
+    ('SUCCEEDED', True, 'SUCCEEDED', None),
+    ('FAILED_SETUP', True, 'SUCCEEDED', None),
+    ('SUCCEEDED', False, 'FAILED', 'SkyPilot managed job ended without a committed result'),
+    ('FAILED_SETUP', False, 'FAILED', 'SkyPilot managed job setup failed'),
+    ('CANCELLED', False, 'CANCELLED', None),
+])
+def test_managed_terminal_reconciles_without_rewriting_callback(
+    client, sky, managed_cli, managed_transport, state, callback_result, expected, error,
+):
+    job = submit(client)
+    managed_transport.on_launch = lambda args, env: None
+    managed_tick(managed_cli)
+    native_callback = '/internal/jobs/' + job
+    artifact = io.BytesIO()
+    np.savez(artifact, measurements=np.array([[True, True]]))
+    payload = {'status': 'SUCCEEDED', 'summary': {'counts': {'11': 1}},
+               'artifact': base64.b64encode(artifact.getvalue()).decode()}
+    if callback_result:
+        assert client.post(native_callback, headers=callback(job), json=payload).status_code == 200
+    managed_transport.queue_rows = [managed_row(job, status=state)]
+    managed_tick(managed_cli)
+    response = client.get('/api/jobs/' + job, headers=auth()).json()
+    assert (response['status'], response['error']) == (expected, error)
+    assert dispatch(job)['managed_status'] == state
+    replay = client.post(native_callback, headers=callback(job), json=payload)
+    assert replay.status_code == (200 if callback_result else 409)
+    if callback_result:
+        assert client.get('/api/jobs/' + job + '/result', headers=auth()).content == artifact.getvalue()
+    assert not sky.calls
+
+
+def test_managed_stalled_submission_does_not_block_queue_or_resubmit(
+    client, sky, managed_cli, managed_transport,
+):
+    first = submit(client)
+    managed_transport.on_launch = lambda args, env: None
+    managed_tick(managed_cli)
+    second = submit(client)
+    entered, release = Event(), Event()
+
+    def block_launch(args, env):
+        entered.set()
+        release.wait()
+
+    managed_transport.on_launch = block_launch
+    managed_transport.launch_output = {'job_ids': [72]}
+    dispatcher = controller.ManagedDispatcher(managed_cli)
+    managed_transport.queue_rows = [managed_row(first, status='RUNNING')]
+    try:
+        controller.tick(dispatcher, route_managed=True)
+        assert entered.wait(5)
+        dispatcher.observation.join(5)
+        assert status(client, first) == 'RUNNING'
+        assert status(client, second) == 'LAUNCHING'
+        # Until the live submitter reads its reply, a speculative queue match
+        # for its name cannot be adopted or cancelled.
+        managed_transport.queue_rows.append(managed_row(second, job_id=73))
+        controller.tick(dispatcher, route_managed=True)
+        dispatcher.observation.join(5)
+        assert dispatch(second)['managed_id'] is None
+        assert managed_transport.calls.count('launch') == 2
+    finally:
+        release.set()
+        dispatcher.submission.join(5)
+        dispatcher.observation.join(5)
+    assert dispatch(second)['managed_id'] == 72
+
+
+def test_managed_additive_migration_preserves_legacy_dispatch(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, 'DATA', tmp_path)
+    with sqlite3.connect(tmp_path / 'jobs.sqlite3') as db:
+        db.execute("CREATE TABLE job_dispatch (job_id TEXT PRIMARY KEY, launch_id TEXT, down_id TEXT,"
+                   "cancel_id TEXT, intent TEXT, intent_at REAL, retry_pending INTEGER DEFAULT 0,"
+                   "retry_after REAL DEFAULT 0, method TEXT DEFAULT 'launch', cluster TEXT)")
+        db.execute("INSERT INTO job_dispatch(job_id,launch_id,method,cluster) "
+                   "VALUES('legacy','13','exec','existing')")
+    store.init()
+    store.init()
+    row = dispatch('legacy')
+    assert (row['launch_id'], row['method'], row['cluster']) == ('13', 'exec', 'existing')
+    assert row['managed_id'] is None
+    assert row['managed_status'] is None
+
+
+def test_cancel_before_managed_intent_has_no_remote_effect(client, sky, managed_cli, managed_transport):
+    job = submit(client)
+    assert client.post('/api/jobs/' + job + '/cancel', headers=auth()).status_code == 202
+    managed_tick(managed_cli)
+    assert client.delete('/api/jobs/' + job, headers=auth()).status_code == 204
+    assert not managed_transport.calls
+    assert not sky.calls
+
+
+def test_managed_intent_keeps_admitted_physics_image_and_profile(
+    client, sky, managed_cli, managed_transport, monkeypatch,
+):
+    from test_physics_placement import context, job as submit_physics
+
+    profile = context(monkeypatch)
+    admitted = profile['worker_profile']['image']
+    job = submit_physics(client, profile)
+    execution_context = dispatch(job)['profile_json']
+    monkeypatch.setattr(settings, 'WORKER_IMAGE', 'registry.example.invalid/new@sha256:' + '0' * 64)
+
+    def assert_admission(args, env):
+        task = json.loads(Path(args[-1]).read_text())
+        assert task['envs']['QSIM_EXECUTION_CONTEXT'] == execution_context
+        assert task['resources'] == {
+            'cpus': 2, 'memory': 4, 'infra': 'k8s',
+            'image_id': 'docker:' + admitted,
+            'labels': {'workload': 'qsim'},
+        }
+        assert dispatch(job)['managed_image'] == admitted
+
+    managed_transport.on_launch = assert_admission
+    managed_tick(managed_cli)
+    assert managed_transport.calls == ['launch']
+    assert dispatch(job)['managed_id'] == 71
+    assert not sky.calls
+
+
+def test_managed_mode_drains_claimed_legacy_work(client, sky, managed_cli, managed_transport):
+    legacy = submit(client)
+    controller.tick()
+    sky.finish(dispatch(legacy)['launch_id'])
+    client.post('/internal/jobs/' + legacy, headers=callback(legacy), json={'status': 'FAILED'})
+
+    managed = submit(client)
+    managed_transport.on_launch = lambda args, env: assert_managed_task(managed, args, env)
+    managed_tick(managed_cli)
+
+    assert dispatch(legacy)['method'] == 'launch'
+    assert dispatch(legacy)['managed_id'] is None
+    assert client.delete('/api/jobs/' + legacy, headers=auth()).status_code == 204
+    assert dispatch(managed)['managed_id'] == 71
+    assert managed_transport.calls == ['launch']
+    assert [call[0] for call in sky.calls] == ['launch']
