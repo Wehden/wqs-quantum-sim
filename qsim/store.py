@@ -56,6 +56,12 @@ def init():
                    "ON job_dispatch(managed_scope,managed_name) WHERE managed_name IS NOT NULL")
         db.execute("CREATE UNIQUE INDEX IF NOT EXISTS dispatch_managed_id "
                    "ON job_dispatch(managed_scope,managed_id) WHERE managed_id IS NOT NULL")
+        db.execute("""CREATE TABLE IF NOT EXISTS managed_allocations (
+            name TEXT PRIMARY KEY, job_id TEXT, managed_id INTEGER, terminal_at REAL,
+            namespace TEXT, listed_at REAL, present INTEGER, allocation_json TEXT,
+            ambiguous INTEGER NOT NULL DEFAULT 0, retired_at REAL)""")
+        db.execute("""CREATE TRIGGER IF NOT EXISTS managed_allocation_delete AFTER DELETE ON jobs
+            BEGIN DELETE FROM managed_allocations WHERE job_id=OLD.id; END""")
         db.execute("""CREATE TABLE IF NOT EXISTS worker_pool (
             cluster TEXT PRIMARY KEY, job_id TEXT UNIQUE, created REAL NOT NULL,
             released REAL, retired INTEGER NOT NULL DEFAULT 0)""")

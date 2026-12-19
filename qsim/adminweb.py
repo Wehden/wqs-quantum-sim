@@ -218,6 +218,16 @@ def logout(request:Request):
     mutation(request);response=JSONResponse({'status':'signed out'});response.delete_cookie(COOKIE,path=COOKIE_PATH);return response
 
 
+def active_managed_allocation(job, now):
+    observed = job.get('listed_at')
+    if not observed or not 0 <= now - observed <= 180 or job.get('present') != 1:
+        return None
+    allocation = json.loads(job['allocation_json'] or 'null')
+    if allocation and allocation['observed_at'] == observed:
+        return allocation
+    return None
+
+
 def hostname_counts(active_jobs, placement, now):
     observed = placement.get('observed_at', 0)
     available = bool(observed) and now - observed <= 180 and not placement.get('error')
@@ -227,7 +237,18 @@ def hostname_counts(active_jobs, placement, now):
     unplaced, unknown = 0, 0
     for job in active_jobs:
         cluster = job['cluster']
-        if job['status'] == 'QUEUED' or (job['status'] == 'LAUNCHING' and not cluster):
+        if job.get('execution_mode') == 'managed':
+            allocation = active_managed_allocation(job, now)
+            if allocation:
+                hostname = allocation['hostname']
+                host = hosts.setdefault(hostname, {'hostname': hostname, 'launching': 0, 'running': 0, 'total': 0})
+                host[job['status'].lower()] += 1
+                host['total'] += 1
+            elif job.get('managed_status') in (None, 'PENDING', 'SUBMITTED'):
+                unplaced += 1
+            else:
+                unknown += 1
+        elif job['status'] == 'QUEUED' or (job['status'] == 'LAUNCHING' and not cluster):
             unplaced += 1
         elif cluster in clusters and clusters[cluster]:
             host = hosts[clusters[cluster]]
@@ -248,11 +269,20 @@ def operations(request: Request, offset: int = Query(default=0, ge=0)):
     now = time.time()
     with store.connect() as db:
         counts = dict(db.execute('SELECT status,COUNT(*) FROM jobs GROUP BY status').fetchall())
-        active = [dict(r) for r in db.execute("SELECT j.status,d.cluster FROM jobs j LEFT JOIN job_dispatch d ON d.job_id=j.id WHERE j.status IN ('QUEUED','LAUNCHING','RUNNING')")]
-        rows = [dict(r) for r in db.execute("""SELECT j.id,j.name,j.owner,j.status,j.created,j.updated,j.error,d.cluster
-            FROM jobs j LEFT JOIN job_dispatch d ON d.job_id=j.id
-            ORDER BY (j.status IN ('QUEUED','LAUNCHING','RUNNING')) DESC,j.created DESC,j.id
+        dispatch = """FROM jobs j LEFT JOIN job_dispatch d ON d.job_id=j.id
+                      LEFT JOIN managed_allocations a ON a.name=d.managed_name AND a.job_id=j.id"""
+        fields = """d.cluster,d.method AS execution_mode,d.managed_id,d.managed_status,
+                    a.listed_at,a.present,a.allocation_json"""
+        active = [dict(r) for r in db.execute(
+            f"SELECT j.status,{fields} {dispatch} WHERE j.status IN ('QUEUED','LAUNCHING','RUNNING')")]
+        rows = [dict(r) for r in db.execute(f"""SELECT j.id,j.name,j.owner,j.status,j.created,j.updated,j.error,{fields}
+            {dispatch} ORDER BY (j.status IN ('QUEUED','LAUNCHING','RUNNING')) DESC,j.created DESC,j.id
             LIMIT 100 OFFSET ?""", (offset,))]
+        managed_jobs = [dict(r) for r in db.execute("""
+            SELECT d.managed_name AS name,d.managed_id AS job_id,d.managed_status AS status,
+                   d.managed_observed_at AS observed_at
+            FROM job_dispatch d JOIN jobs j ON j.id=d.job_id
+            WHERE d.method='managed' AND j.cleaned=0 ORDER BY j.created DESC LIMIT 100""")]
     try:
         sky = json.loads((settings.DATA / 'skypilot-observation.json').read_text())
     except (OSError, ValueError):
@@ -263,7 +293,25 @@ def operations(request: Request, offset: int = Query(default=0, ge=0)):
     clusters = placement.get('clusters', {}) if fresh else {}
     for row in rows:
         # Current placement cannot establish where a completed job ran.
-        row['hostname'] = clusters.get(row['cluster']) if row['status'] in ('LAUNCHING', 'RUNNING') else None
+        row['hostname'] = None
+        if row['status'] in ('LAUNCHING', 'RUNNING'):
+            if row['execution_mode'] == 'managed':
+                allocation = active_managed_allocation(row, now)
+                row['hostname'] = allocation['hostname'] if allocation else None
+            else:
+                row['hostname'] = clusters.get(row['cluster'])
+        for key in ('listed_at', 'present', 'allocation_json'):
+            row.pop(key)
+    sky['managed_jobs'] = managed_jobs
+    managed_active = [job for job in active if job['execution_mode'] == 'managed']
+    live_allocations = [allocation for job in managed_active
+                        if (allocation := active_managed_allocation(job, now)) is not None]
+    sky['managed_current'] = {
+        'observed_workers': len(live_allocations),
+        'cpus': sum(a['cpus'] for a in live_allocations),
+        'memory_bytes': sum(a['memory_bytes'] for a in live_allocations),
+        'unobserved_jobs': len(managed_active) - len(live_allocations),
+    }
     return {'observed_at': now, 'counts': counts, 'total': sum(counts.values()),
             'jobs': rows, 'offset': offset, 'page_size': 100, 'skypilot': sky,
             'jobs_by_hostname': hostname_counts(active, sky.get('placements', {}), now)}

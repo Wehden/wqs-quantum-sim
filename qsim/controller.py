@@ -13,7 +13,7 @@ from collections import defaultdict
 from pathlib import Path
 from threading import Thread
 from urllib.parse import urlsplit
-from . import settings, store
+from . import managed_evidence, settings, store
 
 log = logging.getLogger("qsim.controller")
 
@@ -134,13 +134,14 @@ class ManagedCLI:
             text=True, check=True,
         ).stdout
 
-    def submit(self, name, task, token):
+    def submit(self, name, task, token=None):
         with tempfile.TemporaryDirectory(prefix='wqs-managed-') as directory:
             path = Path(directory) / 'task.yaml'
             path.write_text(task)
+            secrets = ('--secret', 'QSIM_JOB_TOKEN') if token is not None else ()
             response = json.loads(self._invoke(
                 'launch', '--yes', '--detach-run', '--output', 'json', '--name', name,
-                '--secret', 'QSIM_JOB_TOKEN', str(path), token=token,
+                *secrets, str(path), token=token,
             ))
         ids = response.get('job_ids') if isinstance(response, dict) else None
         if not isinstance(ids, list) or len(ids) != 1 or not _valid_managed_id(ids[0]):
@@ -154,12 +155,15 @@ class ManagedCLI:
             raise ValueError('Invalid Managed Jobs queue response')
         return rows
 
+    def logs(self, job_id):
+        return self._invoke('logs', '--no-follow', '--tail', '30', str(job_id))
+
     def cancel(self, job_id):
         self._invoke('cancel', '--yes', str(job_id))
 
 
-def _managed_config():
-    instance = os.environ.get('QSIM_MANAGED_INSTANCE')
+def _managed_config(default_instance=None):
+    instance = os.environ.get('QSIM_MANAGED_INSTANCE') or default_instance
     if not instance:
         return None
     from sky.server import common
@@ -181,13 +185,18 @@ def _unclaimed_dispatch(row):
             )))
 
 
+def managed_job_name(scope, identifier, owner):
+    return 'wqs-' + _profile_fingerprint((scope, identifier, owner))[:24]
+
+
 def submit_managed(cli, row):
     task = task_config(row)
     if not re.fullmatch(r'docker:[^\s@]+@sha256:[0-9a-f]{64}', task['resources']['image_id']):
         raise ValueError('Managed Jobs requires an immutable worker image')
     token = task['envs'].pop('QSIM_JOB_TOKEN')
-    name = 'wqs-' + _profile_fingerprint((cli.scope, row['id'], row['owner']))[:24]
+    name = managed_job_name(cli.scope, row['id'], row['owner'])
     task['name'] = name
+    task['resources']['labels'][managed_evidence.LABEL] = name
     payload = json.dumps(task, sort_keys=True, allow_nan=False)
     task_digest = hashlib.sha256(payload.encode()).hexdigest()
     now = time.time()
@@ -225,6 +234,8 @@ def _owned_native_row(cli, row, by_name, by_id):
             or row['managed_id'] not in (None, managed_id)
             or not workspaces or any(workspace != cli.workspace for workspace in workspaces)
             or native.get('user_hash') not in (None, cli.owner)
+            or native.get('task_name') not in (None, row['managed_name'])
+            or native.get('pool') is not None
             or type(native.get('task_id')) is not int or native['task_id'] != 0
             or native.get('is_job_group') not in (None, False)
             or native.get('parent_job_id') is not None or native.get('is_primary_in_job_group') is not None
@@ -259,13 +270,18 @@ def _record_managed_observation(row, managed_id, state):
         return job is not None and job['status'] == 'CANCELLED' and state in MANAGED_ACTIVE - {'CANCELLING'}
 
 
-def reconcile_managed(cli, rows):
+def managed_queue_indexes(queue):
     by_name, by_id = defaultdict(list), defaultdict(list)
-    for native in cli.queue():
+    for native in queue:
         if isinstance(native.get('job_name'), str):
             by_name[native['job_name']].append(native)
         if _valid_managed_id(native.get('job_id')):
             by_id[native['job_id']].append(native)
+    return by_name, by_id
+
+
+def reconcile_managed(cli, rows):
+    by_name, by_id = managed_queue_indexes(cli.queue())
     for row in rows:
         native = _owned_native_row(cli, row, by_name, by_id)
         if native is None:

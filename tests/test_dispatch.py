@@ -654,7 +654,7 @@ def test_managed_intent_keeps_admitted_physics_image_and_profile(
         assert task['resources'] == {
             'cpus': 2, 'memory': 4, 'infra': 'k8s',
             'image_id': 'docker:' + admitted,
-            'labels': {'workload': 'qsim'},
+            'labels': {'workload': 'qsim', 'wqs-managed-job': dispatch(job)['managed_name']},
         }
         assert dispatch(job)['managed_image'] == admitted
 

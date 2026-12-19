@@ -227,3 +227,29 @@ def test_hostname_counts_cover_all_jobs_and_withhold_stale_placement(clients):
     assert error_data['jobs_by_hostname']['hosts']==[]
     assert all(r['hostname'] is None for r in error_data['jobs'])
     assert public.get('/operations').status_code==404
+
+
+def test_admin_reports_managed_id_and_fresh_managed_hostname(clients):
+    _, admin = clients
+    bootstrap(admin)
+    now = time.time()
+    name = 'wqs-' + '1' * 24
+    allocation = {'observed_at': now, 'hostname': 'gpu-node', 'cpus': 2, 'memory_bytes': 4_000_000_000}
+    with store.connect() as db:
+        db.execute("INSERT INTO jobs(id,owner,name,status,created,updated,request,callback_hash) "
+                   "VALUES('example','owner','sim','RUNNING',?,?,'private request','private hash')", (now, now))
+        db.execute("INSERT INTO job_dispatch(job_id,method,managed_name,managed_id,managed_status,managed_observed_at) "
+                   "VALUES('example','managed',?,42,'RUNNING',?)", (name, now))
+        db.execute("INSERT INTO managed_allocations(name,job_id,listed_at,present,allocation_json) "
+                   "VALUES(?,'example',?,1,?)", (name, now, json.dumps(allocation)))
+    data = admin.get('/operations').json()
+    assert data['skypilot']['managed_jobs'][0]['job_id'] == 42
+    assert data['skypilot']['managed_current']['memory_bytes'] == 4_000_000_000
+    assert data['jobs'][0]['hostname'] == 'gpu-node'
+    assert data['jobs_by_hostname']['hosts'][0]['running'] == 1
+    assert 'private' not in json.dumps(data)
+    with store.connect() as db:
+        db.execute('UPDATE managed_allocations SET listed_at=?', (now - 181,))
+    stale = admin.get('/operations').json()
+    assert stale['jobs'][0]['hostname'] is None
+    assert stale['jobs_by_hostname']['unknown'] == 1
