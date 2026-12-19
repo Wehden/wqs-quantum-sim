@@ -90,6 +90,25 @@ cost dominates representative API latency. Workload code continues using
 the configured resource profile and SkyPilot placement. A separate review
 covers any added pool, resource profile or public GPU routing. [SkyPilot worker pools](https://docs.skypilot.ai/en/stable/examples/pools.html)
 
+### Dispatcher integration (TASK-043)
+
+The controller selects how it submits new, unclaimed jobs through
+`QSIM_DISPATCH_MODE` (default `legacy`). For the managed mode, set a stable
+`QSIM_MANAGED_INSTANCE` and retain the controller's existing remote SkyPilot
+endpoint and identity. The controller uses the configured SkyPilot workspace
+or the explicit `QSIM_MANAGED_WORKSPACE`. Keep this configuration available
+when switching new work back to legacy so already-managed work can
+still reconcile.
+
+The dispatch row stores the intent, scope fingerprint, immutable image, task
+digest, managed job name and ID, and the latest matched terminal or active
+status. The queue query uses the submitting identity and requires a unique
+name, ID and workspace match. A pending intent with missing or ambiguous
+evidence stays pending. A cancellation targets the exact queue-confirmed ID.
+Native completion preserves an accepted callback result. Allocation retirement
+remains a separate verification step in TASK-044. Production activation
+and live acceptance are tracked in TASK-045.
+
 ## Task sequence
 
 | Task | Deliverable | Verification and owning paths |
