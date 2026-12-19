@@ -1,3 +1,4 @@
+import copy
 import hashlib
 import io
 import tarfile
@@ -726,3 +727,30 @@ def test_stale_cuda_preflight_cannot_open_a_release_hold(tmp_path, services):
     with pytest.raises(ValueError, match='placement catalog'):
         deploy.deploy(bundle(tmp_path, cuda=True), SHA, '123', cuda_preflight=old)
     assert not deploy.held and 'publish' not in deploy.calls
+
+
+def test_managed_versioned_receipt_checks_image_allocation_and_unique_pod():
+    from qsim.controller import managed_job_name
+
+    receipt = evidence()
+    receipt['schema'] = 3
+    scope = 'a' * 64
+    for i, case in enumerate(('clifft_stim', 'qsim_qasm2_sample'), 1):
+        job = receipt['jobs'][case]
+        job.pop('cluster')
+        job.pop('native_job_id')
+        job.update(execution_mode='managed', managed_id=i, managed_scope=scope,
+                   managed_name=managed_job_name(scope, job['id'], job['owner']), terminal_at=5, retired_at=6)
+        job['allocation'].update(pod_uid=f'test-{i}', hostname='worker', cluster=f'test-owned-cluster-{i}',
+                                 observed_at=4, memory_bytes=4_000_000_000, storage_bytes=0, gpus=0,
+                                 runtime_digest=receipt['worker_image'].rsplit('@', 1)[1])
+    release.verify_acceptance(receipt, SHA)
+    for field, value in (('runtime_digest', None), ('memory_bytes', 3_999_999_999), ('pod_uid', 'test-2')):
+        changed = copy.deepcopy(receipt)
+        changed['jobs']['clifft_stim']['allocation'][field] = value
+        with pytest.raises(ValueError):
+            release.verify_acceptance(changed, SHA)
+    changed = copy.deepcopy(receipt)
+    changed['jobs']['clifft_stim']['retired_at'] = 5
+    with pytest.raises(ValueError):
+        release.verify_acceptance(changed, SHA)

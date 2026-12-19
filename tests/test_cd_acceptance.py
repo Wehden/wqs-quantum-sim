@@ -398,3 +398,83 @@ def test_physics_candidate_is_restricted_to_smoke_owner_until_drained_open(clien
     with store.connect() as db:db.execute("UPDATE jobs SET status='SUCCEEDED',cleaned=1")
     release_control.control('open',SHA)
     assert client.post('/api/jobs',headers=auth('bob'),json=bodies[0]).status_code==202
+
+
+def test_release_probe_accepts_verified_managed_and_legacy_members(named_probe_jobs, monkeypatch):
+    from qsim import controller, managed_evidence, observability
+    from test_observability import managed_pod
+
+    selected, image, sky, _, _ = named_probe_jobs
+    case = 'clifft_stim'
+    job = selected[case]
+    scope = 'a' * 64
+    name = controller.managed_job_name(scope, job, 'alice')
+    cluster = managed_evidence.cluster_name(name, 91)
+    with store.connect() as db:
+        db.execute("UPDATE jobs SET cleaned=0 WHERE id=?", (job,))
+        db.execute("UPDATE job_dispatch SET method='managed', managed_id=91, managed_scope=?, "
+                   "managed_name=?, managed_image=?, managed_status='RUNNING', intent_at=? WHERE job_id=?",
+                   (scope, name, image, time.time() - 4, job))
+    listing = [managed_pod(name, cluster, image)]
+    monkeypatch.setattr(observability, 'managed_pods', lambda _: listing)
+    # A successful callback plus a native terminal row is insufficient when the
+    # expected pod is still present or an image mismatch is recorded.
+    observability.collect_managed()
+    with store.connect() as db:
+        db.execute("UPDATE job_dispatch SET managed_status='SUCCEEDED',managed_observed_at=? WHERE job_id=?",
+                   (time.time(), job))
+    assert not release_probe.probe(SHA, 'alice', selected, worker_image=image)['cleaned']
+    with pytest.raises(ValueError, match='Completed smoke jobs required'):
+        release_probe.probe(SHA,'alice',selected,native=True,sky=sky,worker_image=image)
+    listing.clear()
+    observability.collect_managed()
+    receipt = release_probe.probe(SHA,'alice',selected,native=True,sky=sky,worker_image=image)
+    managed = receipt['jobs'][case]
+    assert managed['managed_id'] == 91 and managed['execution_mode'] == 'managed'
+    assert receipt['jobs']['qsim_qasm2_sample']['native_job_id']
+    assert managed['allocation']['memory_bytes'] == 4_000_000_000
+    monkeypatch.setenv('QSIM_DISPATCH_MODE', 'managed')
+    with pytest.raises(ValueError, match='Managed dispatch required'):
+        release_probe.probe(SHA,'alice',selected,native=True,sky=sky,worker_image=image)
+    monkeypatch.delenv('QSIM_DISPATCH_MODE')
+    with store.connect() as db:
+        db.execute("UPDATE managed_allocations SET allocation_json=json_set(allocation_json,'$.runtime_digest',NULL)")
+    with pytest.raises(ValueError, match='retirement unverified'):
+        release_probe.probe(SHA,'alice',selected,native=True,sky=sky,worker_image=image)
+
+
+
+def test_release_probe_requires_all_21_owned_managed_jobs_for_managed_mode(named_probe_jobs, monkeypatch):
+    from qsim import controller, managed_evidence, observability
+    from test_observability import managed_pod
+
+    selected, image, _, _, _ = named_probe_jobs
+    scope = 'a' * 64
+    started_at = time.time() - 4
+    listing = []
+    with store.connect() as db:
+        for native, job in enumerate(selected.values(), 100):
+            name = controller.managed_job_name(scope, job, 'alice')
+            listing.append(managed_pod(name, managed_evidence.cluster_name(name, native),
+                                       image, uid=f'pod-for-{native}'))
+            db.execute('UPDATE jobs SET cleaned=0 WHERE id=?', (job,))
+            db.execute("UPDATE job_dispatch SET method='managed', managed_id=?, managed_scope=?, "
+                       "managed_name=?, managed_image=?, managed_status='RUNNING', intent_at=? WHERE job_id=?",
+                       (native, scope, name, image, started_at, job))
+    monkeypatch.setattr(observability, 'managed_pods', lambda _: listing)
+    monkeypatch.setenv('QSIM_DISPATCH_MODE', 'managed')
+    observability.collect_managed()
+    with store.connect() as db:
+        db.execute("UPDATE job_dispatch SET managed_status='SUCCEEDED', managed_observed_at=?", (time.time(),))
+    listing.clear()
+    observability.collect_managed()
+
+    class UnexpectedLegacy:
+        def __getattr__(self, name):
+            pytest.fail('Managed verification must not query legacy workers')
+
+    receipt = release_probe.probe(SHA, 'alice', selected, native=True, sky=UnexpectedLegacy(), worker_image=image)
+    assert len(receipt['jobs']) == 21
+    assert {job['managed_id'] for job in receipt['jobs'].values()} == set(range(100, 121))
+    assert all(job['execution_mode'] == 'managed' and job['retired_at'] > job['terminal_at']
+               for job in receipt['jobs'].values())

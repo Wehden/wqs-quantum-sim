@@ -83,19 +83,65 @@ def test_both_cuda_paths_submit_unordered_compatible_accelerators():
         held_cuda.task_config(IMAGE, 'runpod')
 
 
-@pytest.mark.parametrize('ending', ['SUCCEEDED', 'FAILED_SETUP', 'CANCELLED'])
-def test_native_result_waits_for_terminal_sky_status(monkeypatch, ending):
+@pytest.mark.parametrize('lost_ack', [False, True])
+def test_held_managed_job_reconciles_result_and_retirement(monkeypatch, tmp_path, lost_ack):
     from types import SimpleNamespace
 
-    states = iter(['INIT', 'PENDING', 'SETTING_UP', 'RUNNING', ending])
-    pauses = []
-    monkeypatch.setattr(held_cuda, 'wait_request', lambda *_: 'SUCCEEDED')
-    monkeypatch.setattr(held_cuda.time, 'sleep', pauses.append)
-    sky = SimpleNamespace(queue=lambda *_, **__: 'read',
-                          get=lambda _: [{'job_id': 7, 'status': next(states)}])
+    from qsim import controller, managed_evidence, observability, release_control, settings, store
+    from test_observability import managed_pod
+    from tools.cd import release
 
-    assert held_cuda.native_result(sky, 'worker', 7)['status'] == ending
-    assert len(pauses) == 4
+    monkeypatch.setattr(settings, 'DATA', tmp_path)
+    store.init()
+    sha, owner, catalog = 'c' * 40, 'release-verifier', 'd' * 64
+    release_control.control('hold', sha)
+    release_control.control('smoke', sha, owner)
+    scope = 'e' * 64
+    name = controller.managed_job_name(scope, sha, owner)
+    cluster = managed_evidence.cluster_name(name, 7)
+    listing = []
+    launches = []
+    monkeypatch.setattr(observability, 'managed_pods', lambda _: listing)
+    monkeypatch.setattr(held_cuda.time, 'sleep', lambda _: observability.collect_managed())
+
+    def launch(actual_name, task):
+        launches.append(actual_name)
+        config = json.loads(task)
+        assert config['resources']['labels']['wqs-managed-job'] == name
+        assert config['resources']['image_id'] == 'docker:' + IMAGE
+        assert 'job' not in config
+        if lost_ack:
+            raise OSError('interrupted after submission')
+        return 7
+
+    states = iter([('other', 'RUNNING'), ('default', 'RUNNING'), ('default', 'SUCCEEDED')])
+
+    def queue():
+        workspace, status = next(states)
+        if status == 'RUNNING':
+            listing[:] = [managed_pod(name, cluster, IMAGE, gpu=True)]
+            observability.collect_managed()
+        if status == 'SUCCEEDED':
+            listing.clear()
+        return [dict(job_name=name, job_id=7, workspace=workspace, task_id=0, status=status)]
+
+    def logs(job_id):
+        assert job_id == 7
+        with store.connect() as db:
+            assert db.execute('SELECT retired_at FROM managed_allocations').fetchone()[0] is not None
+        return worker_output()
+
+    cli = SimpleNamespace(scope=scope, owner='controller', workspace='default', submit=launch, queue=queue, logs=logs)
+    if lost_ack:
+        with pytest.raises(OSError):
+            held_cuda.execute(cli, sha, owner, IMAGE, NATIVE, catalog)
+    receipt = held_cuda.execute(cli, sha, owner, IMAGE, NATIVE, catalog)
+    assert receipt['managed_id'] == 7 and receipt['retired']
+    assert receipt['allocation']['runtime_digest'] == 'sha256:' + 'a' * 64
+    release.verify_cuda_acceptance(receipt, sha, owner, IMAGE, NATIVE)
+    assert held_cuda.execute(cli, sha, owner, IMAGE, NATIVE, catalog) == receipt
+    assert launches == [name]
+    assert release_control.control('status', sha)['release'] == sha
 
 
 def test_held_verifier_checks_smoke_identity_before_any_sky_operation(monkeypatch, tmp_path):

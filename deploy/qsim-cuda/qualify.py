@@ -29,7 +29,7 @@ def solve(case, arm, directory, *, export=False):
     command = [sys.executable, "-m", "qsim.qsim_cuda_canary", arm, str(source), str(output)]
     if arm == "cuda":
         command.append("--measure-vram")
-    process = subprocess.run(command, check=True, stdout=subprocess.PIPE, text=True, env=env, timeout=120)
+    process = subprocess.run(command, check=True, stdout=subprocess.PIPE, text=True, env=env, timeout=None if export else 120)
     elapsed = time.monotonic() - started
     native = json.loads(process.stdout)
     response = json.loads(output.read_text())

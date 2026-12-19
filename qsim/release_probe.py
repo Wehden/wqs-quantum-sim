@@ -3,6 +3,7 @@ import argparse
 import contextlib
 import io
 import json
+import os
 import re
 import time
 
@@ -98,8 +99,12 @@ def probe(sha, owner, job_ids, native=False, sky=None, worker_image=None):
             raise ValueError('Release smoke admission required')
         jobs = {}
         for name,job in selection.items():
-            row = db.execute('SELECT j.*,d.cluster,d.launch_id,d.profile_json,d.native_job_id '
+            row = db.execute('SELECT j.*,d.cluster,d.launch_id,d.profile_json,d.native_job_id,'
+                             'd.method,d.intent_at,d.managed_name,d.managed_id,d.managed_scope,'
+                             'd.managed_image,d.managed_status,d.managed_observed_at,'
+                             'a.allocation_json,a.ambiguous,a.retired_at '
                              'FROM jobs j JOIN job_dispatch d ON d.job_id=j.id '
+                             'LEFT JOIN managed_allocations a ON a.name=d.managed_name AND a.job_id=j.id '
                              'WHERE j.id=? AND j.owner=?',(job,owner)).fetchone()
             if row is None:raise ValueError('Smoke job identity mismatch')
             jobs[name] = dict(row)
@@ -171,11 +176,45 @@ def probe(sha, owner, job_ids, native=False, sky=None, worker_image=None):
         result['jobs']=records
     if native:
         if not jobs or not result['cleaned']:raise ValueError('Completed smoke jobs required')
+        managed = {name: job for name, job in jobs.items() if job['method'] == 'managed'}
+        legacy = {name: job for name, job in jobs.items() if job['method'] != 'managed'}
+        if legacy and os.environ.get('QSIM_DISPATCH_MODE') == 'managed':
+            raise ValueError('Managed dispatch required for current release smoke jobs')
+        if managed:
+            if not versioned:
+                raise ValueError('Named smoke inventory required for Managed Jobs')
+            from . import managed_evidence
+            from .controller import managed_job_name
+            seen = set()
+            for name, job in managed.items():
+                identifier, scope = job['managed_id'], job['managed_scope']
+                identity = (scope, identifier)
+                allocation = managed_evidence.read_allocation(job)
+                terminal, retired = job['managed_observed_at'], job['retired_at']
+                if (not isinstance(scope, str) or not re.fullmatch(r'[0-9a-f]{64}', scope)
+                        or identity in seen or job['managed_status'] != 'SUCCEEDED'
+                        or job['managed_name'] != managed_job_name(scope, job['id'], owner)
+                        or job['managed_image'] != worker_image or job['ambiguous'] != 0
+                        or not managed_evidence.verified_allocation(
+                            allocation, job['managed_name'], identifier, worker_image)
+                        or not all(type(value) in (int, float) for value in (job['intent_at'], terminal, retired))
+                        or not job['intent_at'] <= allocation['observed_at'] < retired <= now
+                        or not job['intent_at'] <= terminal < retired):
+                    raise ValueError('Managed smoke identity, image or retirement unverified')
+                seen.add(identity)
+                records[name].update(
+                    execution_mode='managed', managed_name=job['managed_name'], managed_id=identifier,
+                    managed_scope=scope, native_status='SUCCEEDED', terminal_at=terminal,
+                    retired_at=retired, allocation={**allocation, 'backend': 'cpu'},
+                )
+            if not legacy:
+                result['native_succeeded'] = True
+                return result
         if sky is None:import sky
         queues,handles={},{}
-        if any(not job['launch_id'] or not job['cluster'] for job in jobs.values()):
+        if any(not job['launch_id'] or not job['cluster'] for job in legacy.values()):
             raise ValueError('Missing native job identity')
-        clusters=sorted({job['cluster'] for job in jobs.values()})
+        clusters=sorted({job['cluster'] for job in legacy.values()})
         # Queue reads are asynchronous. Submit them together, and refresh the
         # allocation inventory once so a distributed release fits the same
         # bounded verifier budget as a release reusing one worker.
@@ -193,7 +232,7 @@ def probe(sha, owner, job_ids, native=False, sky=None, worker_image=None):
                 if image!=worker_image or handle.launched_nodes!=1 or resources.accelerators or cpus<2 or memory<4:
                     raise ValueError('Native allocation profile/image mismatch')
                 handles[cluster]={'worker_image':image,'cpus':cpus,'memory_gib':memory,'backend':'cpu'}
-        for name,job in jobs.items():
+        for name,job in legacy.items():
             cluster=job['cluster']
             native_id=job['native_job_id']
             if native_id is None:native_id,_=sky.get(job['launch_id'])

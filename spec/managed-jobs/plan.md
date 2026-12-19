@@ -1,10 +1,9 @@
 # SkyPilot Managed Jobs for WQS
 
-The WQS dispatcher starts clusters with `sky.launch` and submits to idle
-workers with `sky.exec`. The held CUDA verifier starts its own cluster.
-Those paths persist a cluster name and a cluster-local job ID. Managed Jobs
-give WQS a controller-level job ID and move allocation lifecycle ownership
-to SkyPilot. [Current dispatcher](../../qsim/controller.py) ·
+The legacy WQS dispatcher starts clusters with `sky.launch` and submits to idle
+workers with `sky.exec`. These paths persist a cluster name and a cluster-local
+job ID. Managed Jobs give WQS a controller-level job ID and move allocation
+lifecycle ownership to SkyPilot. The held CUDA verifier uses the managed path. [Current dispatcher](../../qsim/controller.py) ·
 [Held verifier](../../qsim/held_cuda.py) ·
 [SkyPilot Managed Jobs](https://docs.skypilot.ai/en/stable/examples/managed-jobs.html)
 
@@ -109,6 +108,34 @@ Native completion preserves an accepted callback result. Allocation retirement
 remains a separate verification step in TASK-044. Production activation
 and live acceptance are tracked in TASK-045.
 
+### Observation and release verification (TASK-044)
+
+The observer reads the existing worker namespace through its pod-list permission.
+`QSIM_WORKER_NAMESPACE` must identify the namespace where the configured
+SkyPilot Kubernetes context launches WQS workers. Each task carries the durable
+WQS managed name as a pod label. The observer joins that label and the
+SkyPilot cluster identity to the managed ID. It captures the worker pod UID,
+actual node, runtime image digest, and requested resources while the pod is
+visible. Kubernetes reports memory requests in decimal gigabytes for these
+SkyPilot profiles. The release verifier compares the resulting bytes.
+
+Retirement requires a complete pod list acquired after the controller has
+recorded an owned terminal state. Deleting pods still block retirement.
+An interrupted list retains prior evidence. The release probe independently
+requires a matching runtime image and unambiguous allocation record for each
+successful managed case. A missed or ambiguous placement cannot qualify a
+release. The console reports managed IDs and native status separately from
+legacy cluster-local IDs.
+
+The held CUDA verifier journals its intent, launches through the same
+Managed Jobs CLI, and resumes the original attempt by name and scope after
+an interrupted reply. Its fixed numerical result comes from that managed
+job's retained logs. Successful acceptance requires the live image and GPU
+allocation record, the native terminal state, and observed retirement. The
+existing held-admission, backup, and CPU smoke workflow remains the entry
+point. Enabling managed dispatch for production traffic and running live
+acceptance remain TASK-045.
+
 ## Task sequence
 
 | Task | Deliverable | Verification and owning paths |
@@ -126,7 +153,7 @@ results and review of this deployment design.
 
 ## Definition of done
 
-- [ ] Submit and reconcile using the configured SkyPilot Managed Jobs authority.
-- [ ] Pass isolated tests for native failure, lost responses, restarts, cancellation and legacy rows.
+- [x] Implement submission and reconciliation using the configured SkyPilot Managed Jobs authority.
+- [x] Pass isolated tests for native failure, lost responses, restarts, cancellation and legacy rows.
 - [ ] Complete packaged-image and live release acceptance, including the owned allocation receipts.
 - [ ] Record measured latency and the cutover and backout evidence in the release ledger.

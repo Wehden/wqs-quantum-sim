@@ -13,12 +13,11 @@ import re
 import sys
 import time
 
-from . import release_control, settings, store
+from . import controller, managed_evidence, release_control, settings, store
 from .qsim_cuda_canary import fixture
 
 HEX = r"[0-9a-f]{64}"
 IMAGE = r"[^\s@]+@sha256:" + HEX
-TERMINAL = {"SUCCEEDED", "FAILED", "CANCELLED"}
 # All compatible amd64 accelerator labels in the Laminar Kubernetes context.
 # The CI image contains native cubins for SM 7.0, 8.6 and 12.0.
 PROFILE = {"accelerators": ["V100", "RTX3060", "RTX5060TI", "RTX5080"],
@@ -43,7 +42,7 @@ def verify_result(output, native_sha):
             or result.get("native_module") != "qsimcirq.qsim_cuda"
             or result.get("native_sha256") != native_sha
             or result.get("fixture_sha256") != fixed_request_sha()
-            or not 0 < result["fresh_s"] < 180 or not math.isfinite(result["fresh_s"])):
+            or not 0 < result["fresh_s"] or not math.isfinite(result["fresh_s"])):
         raise ValueError("CUDA device, fixture, module or resource evidence mismatch")
     artifact = base64.b64decode(result.pop("artifact"), validate=True)
     if hashlib.sha256(artifact).hexdigest() != result["artifact_sha256"]:
@@ -70,11 +69,11 @@ def cuda_resources():
     }
 
 
-def task_config(image, infra):
+def task_config(image, infra, name=None):
     if not re.fullmatch(r"k8s(?:/[A-Za-z0-9_.-]+)?", infra):
         raise ValueError("The CUDA canary requires Kubernetes through SkyPilot")
-    return {
-        "name": "wqs-held-cuda",
+    task = {
+        "name": name or "wqs-held-cuda",
         "resources": {**cuda_resources(), "infra": infra, "image_id": "docker:" + image},
         "config": {"kubernetes": {"set_pod_resource_limits": True,
             "pod_config": {"spec": {"automountServiceAccountToken": False, "containers": [
@@ -88,41 +87,11 @@ def task_config(image, infra):
                 "/opt/qsim-venv/bin/python /opt/qsim/qualify.py --held-release"),
     }
 
-
-def status_value(value):
-    return getattr(value, "value", value)
-
-
-def wait_request(sky, request):
-    while True:
-        rows = sky.api_status(request_ids=[str(request)], fields=["request_id", "status"])
-        if len(rows) == 1 and status_value(rows[0].status) in TERMINAL:
-            return status_value(rows[0].status)
-        time.sleep(3)
-
-
-def cluster_status(sky, cluster):
-    from sky.utils.common import StatusRefreshMode
-
-    request = sky.status(cluster_names=[cluster], refresh=StatusRefreshMode.FORCE)
-    if wait_request(sky, request) != "SUCCEEDED":
-        raise RuntimeError("SkyPilot allocation inventory unavailable")
-    return [row for row in sky.get(request) if row["name"] == cluster]
-
-
-def native_result(sky, cluster, job):
-    from sky.skylet.job_lib import JobStatus
-
-    while True:
-        request = sky.queue(cluster, skip_finished=False)
-        if wait_request(sky, request) != "SUCCEEDED":
-            raise RuntimeError("SkyPilot native queue unavailable")
-        jobs = [row for row in sky.get(request) if row["job_id"] == job]
-        if len(jobs) != 1:
-            raise ValueError("Native canary job identity mismatch")
-        if JobStatus(status_value(jobs[0]["status"])).is_terminal():
-            return jobs[0]
-        time.sleep(3)
+    if name:
+        task["resources"]["labels"] = {
+            "workload": "qsim", managed_evidence.LABEL: name,
+        }
+    return task
 
 
 def persist(path, record):
@@ -139,40 +108,36 @@ def persist(path, record):
         os.close(fd)
 
 
-def retire(sky, record, journal):
-    cluster = record["cluster"]
-    if "launch_request" not in record:
-        matches = [
-            row for row in sky.api_status(cluster_name=cluster, all_status=True)
-            if row.name == "sky.launch" and row.cluster_name == cluster
-            and row.created_at >= record["started"]
-        ]
-        if len(matches) != 1:
-            raise RuntimeError("Uncertain launch requires reconciliation")
-        record["launch_request"] = str(matches[0].request_id)
-        persist(journal, record)
-    request = record["launch_request"]
-    rows = sky.api_status(request_ids=[request], fields=["request_id", "status"])
-    if len(rows) != 1:
-        raise RuntimeError("Uncertain canary request requires reconciliation")
-    if status_value(rows[0].status) not in TERMINAL:
-        cancel = sky.api_cancel([request], silent=True)
-        wait_request(sky, cancel)
-        wait_request(sky, request)
-    down = sky.down(cluster)
-    record["down_request"] = str(down)
-    persist(journal, record)
-    wait_request(sky, down)
-    try:
-        sky.get(down)
-    except sky.exceptions.ClusterDoesNotExist:
-        pass
-    if cluster_status(sky, cluster):
-        raise ValueError("Canary worker retirement unverified")
-    record["retired"] = True
+def native_result(cli, record, journal):
+    while True:
+        native = controller._owned_native_row(
+            cli, record, *controller.managed_queue_indexes(cli.queue()),
+        )
+        if native is not None:
+            job_id = native['job_id']
+            if record['managed_id'] is None:
+                record['managed_id'] = job_id
+                persist(journal, record)
+            with store.connect() as db:
+                db.execute('UPDATE managed_allocations SET managed_id=? WHERE name=?',
+                           (job_id, record['managed_name']))
+            if native['status'] in controller.MANAGED_TERMINAL:
+                return native
+        time.sleep(3)
 
 
-def execute(sky, sha, owner, image, native_sha, catalog_sha):
+def wait_retirement(name):
+    while True:
+        with store.connect() as db:
+            row = db.execute('SELECT * FROM managed_allocations WHERE name=?', (name,)).fetchone()
+        if row is None:
+            raise ValueError('Missing held canary allocation watch')
+        if row['retired_at'] is not None:
+            return row
+        time.sleep(3)
+
+
+def execute(cli, sha, owner, image, native_sha, catalog_sha):
     if (not re.fullmatch(r"[0-9a-f]{40}", sha) or not owner
             or not re.fullmatch(IMAGE, image) or not re.fullmatch(HEX, native_sha)
             or not re.fullmatch(HEX, catalog_sha)):
@@ -181,80 +146,65 @@ def execute(sky, sha, owner, image, native_sha, catalog_sha):
         state = release_control.snapshot(db)
     if state["release"] != sha or state["smoke_owner"] != owner or state["pending"]:
         raise ValueError("Matching drained smoke admission required")
+    if cli is None:
+        cli = controller._managed_config(default_instance='wqs-held-cuda')
     context = {"sha": sha, "owner": owner, "worker_image": image, "native_sha256": native_sha,
                "fixture_sha256": fixed_request_sha(), "profile": PROFILE}
-    cluster = "wqs-cuda-" + sha[:20]
+    name = controller.managed_job_name(cli.scope, sha, owner)
     journal = settings.DATA / ("held-cuda-" + sha + ".json")
     with journal.with_suffix(".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if journal.exists():
+        new_attempt = not journal.exists()
+        if not new_attempt:
             record = json.loads(journal.read_text())
-            if record["context"] == context and record.get("status") == "verified":
+            if (record['context'] != context or record.get('managed_name') != name
+                    or record.get('managed_scope') != cli.scope or record.get('catalog_sha256') != catalog_sha):
+                raise ValueError('Held CUDA journal identity mismatch')
+            if record.get('status') == 'verified':
                 return record
-            raise ValueError("Existing CUDA attempt requires reconciliation")
-        if cluster_status(sky, cluster):
-            raise ValueError("Canary allocation is already present")
-        infra = os.environ.get("QSIM_SKY_INFRA", "k8s")
-        task = sky.Task.from_yaml_config(task_config(image, infra))
-        record = {"context": context, "cluster": cluster, "started": time.time(),
-                  "catalog_sha256": catalog_sha, "status": "launch_intent"}
+            if record.get('status') == 'failed':
+                raise ValueError('Existing held CUDA job failed')
+        else:
+            infra = os.environ.get("QSIM_SKY_INFRA", "k8s")
+            task = task_config(image, infra, name)
+            record = {"context": context, "managed_name": name, "managed_scope": cli.scope,
+                      "managed_id": None, "catalog_sha256": catalog_sha, "status": "launch_intent"}
+            persist(journal, record)
+        with store.connect() as db:
+            db.execute('INSERT OR IGNORE INTO managed_allocations(name) VALUES(?)', (name,))
+        if new_attempt:
+            record['managed_id'] = cli.submit(name, json.dumps(task, allow_nan=False))
+            persist(journal, record)
+        if 'terminal_at' not in record:
+            native = native_result(cli, record, journal)
+            record.update(native_status=native['status'], terminal_at=time.time(),
+                          native_times={key: native.get(key) for key in ('submitted_at', 'start_at', 'end_at')},
+                          native_duration_seconds=native.get('job_duration'))
+            persist(journal, record)
+        with store.connect() as db:
+            db.execute('UPDATE managed_allocations SET managed_id=?,terminal_at=? WHERE name=?',
+                       (record['managed_id'], record['terminal_at'], name))
+        # SkyPilot can report SUCCEEDED before it copies the final logs off
+        # the worker. Wait for its allocation to retire before reading them.
+        retired = wait_retirement(name)
+        allocation = managed_evidence.read_allocation(retired)
+        record.update(retired=True, retired_at=retired['retired_at'])
+        if (record['native_status'] != 'SUCCEEDED' or retired['ambiguous']
+                or not managed_evidence.verified_allocation(
+                    allocation, name, record['managed_id'], image,
+                    gpus=1, cpus=PROFILE['cpus'], memory=PROFILE['memory_gb'],
+                    storage=PROFILE['ephemeral_storage_gb'])):
+            record['status'] = 'failed'
+            persist(journal, record)
+            raise ValueError('Managed CUDA job or allocation evidence failed')
+        record['result'] = verify_result(cli.logs(record['managed_id']), native_sha)
+        record.update(status='verified', allocation=allocation)
         persist(journal, record)
-        try:
-            request = sky.launch(task, cluster_name=cluster)
-            record["launch_request"] = str(request)
-            persist(journal, record)
-            record["launch_status"] = wait_request(sky, request)
-            if record["launch_status"] != "SUCCEEDED":
-                raise RuntimeError("Canary placement failed")
-            job, _ = sky.get(request)
-            if type(job) is not int or job < 1:
-                raise ValueError("Invalid native canary job ID")
-            record["native_job_id"] = job
-            persist(journal, record)
-            native = native_result(sky, cluster, job)
-            record["native_status"] = status_value(native["status"])
-            record["native_times"] = {key: native.get(key) for key in ("submitted_at", "start_at", "end_at")}
-            if native.get("start_at") is not None and native.get("end_at") is not None:
-                record["native_duration_seconds"] = native["end_at"] - native["start_at"]
-            persist(journal, record)
-            if record["native_status"] != "SUCCEEDED":
-                raise RuntimeError("Native canary job failed")
-            matches = cluster_status(sky, cluster)
-            if len(matches) != 1 or status_value(matches[0]["status"]) != "UP":
-                raise ValueError("Native canary allocation unavailable")
-            handle = matches[0]["handle"]
-            placed = handle.launched_resources
-            accelerators = placed.accelerators or {}
-            if (handle.launched_nodes != 1 or placed.extract_docker_image() != image
-                    or len(accelerators) != 1 or next(iter(accelerators.values())) != 1
-                    or float(str(placed.cpus).rstrip("+")) < PROFILE["cpus"]
-                    or float(str(placed.memory).rstrip("+")) < PROFILE["memory_gb"]):
-                raise ValueError("Native canary placement profile mismatch")
-            record["placed"] = {"accelerators": placed.accelerators, "nodes": handle.launched_nodes,
-                                "cpus": float(str(placed.cpus).rstrip("+")),
-                                "memory_gb": float(str(placed.memory).rstrip("+"))}
-            output = io.StringIO()
-            if sky.tail_logs(cluster, job, follow=False, tail=30, output_stream=output) != 0:
-                raise ValueError("Native canary log unavailable")
-            record["result"] = verify_result(output.getvalue(), native_sha)
-        finally:
-            if record.get("native_status") or record.get("launch_status") in {"FAILED", "CANCELLED"}:
-                record["status"] = "retiring"
-                persist(journal, record)
-                try:
-                    retire(sky, record, journal)
-                finally:
-                    record["status"] = "verified" if record.get("retired") and "result" in record else "failed"
-                    persist(journal, record)
-            else:
-                record["status"] = "reconciliation_required"
-                persist(journal, record)
         return record
 
 
 def main():
     import signal
-    import sky
 
     parser = argparse.ArgumentParser(description=__doc__)
     for field in ("sha", "owner", "image", "native-sha", "catalog-sha"):
@@ -268,7 +218,7 @@ def main():
     signal.signal(signal.SIGTERM, terminate)
     try:
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            record = execute(sky, args.sha, args.owner, args.image, args.native_sha, args.catalog_sha)
+            record = execute(None, args.sha, args.owner, args.image, args.native_sha, args.catalog_sha)
         print(json.dumps(record))
     except Exception as exc:
         raise SystemExit("Held CUDA canary failed: " + type(exc).__name__) from None

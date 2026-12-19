@@ -1,10 +1,12 @@
 """Read-only SkyPilot reporting, isolated from the dispatcher and web requests."""
+from collections import defaultdict
 import json
 import math
 import os
 import re
 import time
-from . import settings
+from threading import Thread
+from . import managed_evidence as evidence, settings, store
 
 CLUSTER = re.compile(r'^qs-[0-9a-f]{20}$')
 
@@ -98,6 +100,90 @@ def collect_placements():
         return {'observed_at': time.time(), 'clusters': {}, 'error': type(error).__name__}
 
 
+def managed_pods(namespace):
+    from kubernetes import client, config
+
+    config.load_incluster_config()
+    page = client.CoreV1Api().list_namespaced_pod(namespace, _request_timeout=15)
+    if page.metadata._continue:
+        raise ValueError('Incomplete managed allocation inventory')
+    return page.items
+
+
+def collect_managed():
+    from .controller import MANAGED_TERMINAL
+
+    with store.connect() as db:
+        # Synchronize confirmed queue identity, including terminal states, from the
+        # submitting controller. The observer never needs its credential or queue.
+        db.execute("""INSERT OR IGNORE INTO managed_allocations(name,job_id)
+                      SELECT d.managed_name,d.job_id FROM job_dispatch d JOIN jobs j ON j.id=d.job_id
+                      WHERE d.method='managed' AND d.managed_name IS NOT NULL AND j.cleaned=0""")
+        registrations = [dict(row) for row in db.execute("""
+            SELECT a.*,d.managed_id AS queue_id,d.managed_status,d.managed_observed_at
+            FROM managed_allocations a LEFT JOIN job_dispatch d ON d.job_id=a.job_id
+            WHERE a.retired_at IS NULL""")]
+    if not registrations:
+        return
+    namespace = os.environ.get('QSIM_WORKER_NAMESPACE', 'qsim-jobs')
+    listed_at = time.time()
+    by_name, by_cluster = defaultdict(list), defaultdict(list)
+    for pod in managed_pods(namespace):
+        labels = pod.metadata.labels or {}
+        name = labels.get(evidence.LABEL)
+        cluster = labels.get('skypilot-cluster-name')
+        if name:
+            by_name[name].append(pod)
+        if cluster:
+            by_cluster[cluster].append(pod)
+            prefix, _, suffix = cluster.rpartition('-')
+            if re.fullmatch(r'[a-z0-9]{4,8}', suffix):
+                by_cluster[prefix].append(pod)
+    with store.connect() as db:
+        db.execute('BEGIN IMMEDIATE')
+        for row in registrations:
+            name = row['name']
+            if row['namespace'] not in (None, namespace):
+                continue
+            job_id = row['job_id']
+            managed_id = row['queue_id'] if job_id else row['managed_id']
+            terminal_at = (row['managed_observed_at'] if row['managed_status'] in MANAGED_TERMINAL
+                           else row['terminal_at'])
+            cluster = evidence.cluster_name(name, managed_id) if managed_id else None
+            candidates = {pod.metadata.uid: pod for pod in
+                          [*by_name[name], *by_cluster.get(cluster, ())]}
+            prior = evidence.read_allocation(row)
+            observed = None
+            if len(candidates) == 1:
+                pod = next(iter(candidates.values()))
+                labels = pod.metadata.labels or {}
+                if (labels.get(evidence.LABEL) == name and labels.get('ray-node-type') == 'head'
+                        and (cluster is None or evidence.cluster_matches(labels.get('skypilot-cluster-name', ''), cluster))):
+                    observed = evidence.allocation(pod, listed_at)
+            ambiguous = (row['ambiguous'] or len(candidates) > 1 or bool(
+                observed and prior and observed['pod_uid'] != prior['pod_uid']))
+            # Retirement requires a completed list acquired after the matched
+            # native terminal observation. Deleting pods still count as present.
+            retired_at = listed_at if managed_id and terminal_at and listed_at > terminal_at and not candidates else None
+            db.execute("""UPDATE managed_allocations SET namespace=?,listed_at=?,present=?,
+                       allocation_json=?,ambiguous=?,retired_at=? WHERE name=? AND retired_at IS NULL""",
+                       (namespace, listed_at, len(candidates), json.dumps(observed or prior, allow_nan=False),
+                        ambiguous, retired_at, name))
+            if retired_at is not None and job_id is not None:
+                (settings.DATA / job_id / 'callback-token').unlink(missing_ok=True)
+                db.execute('UPDATE jobs SET cleaned=1 WHERE id=?', (job_id,))
+
+
+def observe_managed():
+    while True:
+        try:
+            collect_managed()
+        except Exception as error:
+            # Keep the last positive evidence. A failed list cannot prove absence.
+            print('Managed allocation observation failed: ' + type(error).__name__, flush=True)
+        time.sleep(3)
+
+
 def write_snapshot(value):
     path = settings.DATA / 'skypilot-observation.json'
     temporary = path.with_suffix('.tmp')
@@ -135,6 +221,7 @@ def collect(sky):
 
 def main():
     import sky
+    Thread(target=observe_managed, daemon=True).start()
     while True:
         try:
             collect(sky)

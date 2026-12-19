@@ -341,6 +341,8 @@ class Deployer:
             '--sha', sha, '--owner', self.config['smoke_owner'], '--image', image,
             '--native-sha', native_sha, '--catalog-sha', preflight['catalog_sha256'], timeout=None,
         ))
+        if result.get('managed_id') is None:
+            raise ValueError('New held CUDA acceptance requires a managed job')
         verify_cuda_acceptance(result, sha, self.config['smoke_owner'], image, native_sha)
         if result.get('catalog_sha256') != preflight['catalog_sha256']:
             raise ValueError('CUDA scheduler preflight identity mismatch')
@@ -452,18 +454,52 @@ def validate_cuda_preflight(value):
     return {'observed_at': int(match[1]), 'catalog_sha256': match[2], 'policy_revision': match[3]}
 
 
+def verify_managed_receipt(record, image, identifier, owner, *, gpus=0, memory=4, storage=0):
+    scope, name = record.get('managed_scope'), record.get('managed_name')
+    job_id = record.get('managed_id')
+    allocation = record.get('allocation', {})
+    terminal, retired = record.get('terminal_at'), record.get('retired_at')
+    if (not isinstance(scope, str) or not re.fullmatch(r'[0-9a-f]{64}', scope)
+            or type(job_id) is not int or job_id < 1 or type(allocation) is not dict
+            or not all(type(value) in (int, float) and 0 < value < float('inf')
+                       for value in (terminal, retired, allocation.get('observed_at')))
+            or not terminal < retired <= time.time() or not allocation['observed_at'] < retired
+            or allocation.get('worker_image') != image
+            or allocation.get('runtime_digest') != image.rsplit('@', 1)[-1]
+            or type(allocation.get('gpus')) not in (int, float) or allocation['gpus'] != gpus
+            or any(not isinstance(allocation.get(key), str) or not allocation[key]
+                   for key in ('pod_uid', 'hostname', 'cluster'))
+            or any(type(allocation.get(key)) not in (int, float) or not minimum <= allocation[key] < float('inf')
+                   for key, minimum in (('cpus', 2), ('memory_bytes', memory * 10**9),
+                                        ('storage_bytes', storage * 10**9)))):
+        raise ValueError('Managed job allocation or retirement mismatch')
+    if not re.fullmatch(rf'[a-z0-9-]+-{job_id}(?:-[a-z0-9]{{4,8}})?', allocation['cluster']):
+        raise ValueError('Managed job allocation ID mismatch')
+    name_digest = hashlib.sha256(json.dumps([scope, identifier, owner], sort_keys=True,
+                                            separators=(',', ':')).encode()).hexdigest()
+    if name != 'wqs-' + name_digest[:24]:
+        raise ValueError('Managed job ownership mismatch')
+    return (scope, job_id)
+
+
 def verify_cuda_acceptance(receipt, sha, owner, image, native_sha):
     context, result = receipt.get('context', {}), receipt.get('result', {})
-    placed = receipt.get('placed', {})
-    accelerators = placed.get('accelerators')
+    if receipt.get('managed_id') is not None:
+        verify_managed_receipt(receipt, image, sha, owner, gpus=1, memory=16, storage=30)
+    else:
+        # Historical receipts can still be read. Deployment requires a managed receipt.
+        placed = receipt.get('placed', {})
+        accelerators = placed.get('accelerators')
+        if (receipt.get('cluster') != 'wqs-cuda-' + sha[:20]
+                or type(receipt.get('native_job_id')) is not int or receipt['native_job_id'] < 1
+                or not receipt.get('launch_request') or not receipt.get('down_request')
+                or placed.get('nodes') != 1 or not isinstance(accelerators, dict)
+                or len(accelerators) != 1 or next(iter(accelerators.values())) != 1
+                or any(type(placed.get(key)) not in (int, float) or not minimum <= placed[key] < float('inf')
+                       for key, minimum in (('cpus', 2), ('memory_gb', 16)))):
+            raise ValueError('Complete held CUDA allocation evidence required')
     if (receipt.get('status') != 'verified' or receipt.get('native_status') != 'SUCCEEDED'
-            or receipt.get('retired') is not True or receipt.get('cluster') != 'wqs-cuda-' + sha[:20]
-            or type(receipt.get('native_job_id')) is not int or receipt['native_job_id'] < 1
-            or not receipt.get('launch_request') or not receipt.get('down_request')
-            or placed.get('nodes') != 1 or not isinstance(accelerators, dict)
-            or len(accelerators) != 1 or next(iter(accelerators.values())) != 1
-            or any(type(placed.get(key)) not in (int, float) or not minimum <= placed[key] < float('inf')
-                   for key, minimum in (('cpus', 2), ('memory_gb', 16)))
+            or receipt.get('retired') is not True
             or context.get('sha') != sha or context.get('owner') != owner
             or context.get('worker_image') != image or context.get('native_sha256') != native_sha
             or result.get('native_sha256') != native_sha or result.get('native_module') != 'qsimcirq.qsim_cuda'
@@ -506,14 +542,14 @@ def verify_acceptance(evidence, sha, *, require_physics=True, worker_image=None,
             raise ValueError('Historical circuit evidence cannot qualify physics')
         return
     image=evidence.get('worker_image')
-    if (type(evidence.get('schema')) is not int or evidence['schema']!=2
+    if (type(evidence.get('schema')) is not int or evidence['schema'] not in (2,3)
             or evidence.get('matrix')!='cpu-physics-v1' or evidence.get('gpu_cells')!=[]
             or set(evidence['cases'])!=SMOKE_CASES or type(evidence.get('jobs')) is not dict
             or set(evidence['jobs'])!=SMOKE_CASES or not isinstance(image,str)
             or not re.fullmatch(r'[^\s@]+@sha256:[0-9a-f]{64}',image)
             or (worker_image is not None and image!=worker_image)):
         raise ValueError('Complete versioned CPU physics acceptance required')
-    ids=set();native_ids=set();owners=set()
+    ids=set();native_ids=set();owners=set();managed_ids=set();managed_pods=set()
     for name,record in evidence['jobs'].items():
         engine,operation=PHYSICS_CASES.get(name,(name.split('_')[0],
             'basis_probabilities' if name.endswith('probability') else 'sample'))
@@ -521,8 +557,7 @@ def verify_acceptance(evidence, sha, *, require_physics=True, worker_image=None,
         if type(record) is not dict:raise ValueError('Invalid acceptance member')
         identifier=record.get('id');cluster=record.get('cluster');native=record.get('native_job_id')
         if (not isinstance(identifier,str) or not re.fullmatch(r'[0-9a-f]{32}',identifier)
-                or identifier in ids or not isinstance(cluster,str) or not re.fullmatch(r'qs-[0-9a-f]{20}',cluster)
-                or type(native) is not int or native<1 or (cluster,native) in native_ids
+                or identifier in ids
                 or not isinstance(record.get('owner'),str) or not record['owner']
                 or record.get('source_sha')!=sha or record.get('worker_image')!=image
                 or record.get('engine')!=engine or record.get('operation')!=operation
@@ -537,11 +572,26 @@ def verify_acceptance(evidence, sha, *, require_physics=True, worker_image=None,
         if (physics and (not isinstance(context,str) or not re.fullmatch(r'[0-9a-f]{64}',context))) or (not physics and context is not None):
             raise ValueError('Acceptance profile context mismatch')
         allocation=record.get('allocation',{})
-        if (allocation.get('worker_image')!=image or allocation.get('backend')!='cpu'
-                or any(type(allocation.get(key)) not in (int,float) or not low<=allocation[key]<float('inf')
-                       for key,low in (('cpus',2),('memory_gib',4)))):
+        if type(allocation) is not dict or allocation.get('worker_image') != image or allocation.get('backend') != 'cpu':
             raise ValueError('Acceptance native allocation mismatch')
-        ids.add(identifier);native_ids.add((cluster,native));owners.add(record['owner'])
+        if record.get('execution_mode') == 'managed':
+            managed = verify_managed_receipt(record, image, identifier, record['owner'])
+            if evidence['schema'] != 3 or managed in managed_ids or allocation['pod_uid'] in managed_pods:
+                raise ValueError('Managed acceptance member is duplicated or unversioned')
+            managed_ids.add(managed)
+            managed_pods.add(allocation['pod_uid'])
+        else:
+            if (record.get('execution_mode') not in (None, 'legacy')
+                    or not isinstance(cluster,str) or not re.fullmatch(r'qs-[0-9a-f]{20}',cluster)
+                    or type(native) is not int or native<1 or (cluster,native) in native_ids):
+                raise ValueError('Legacy acceptance native identity mismatch')
+            if any(type(allocation.get(key)) not in (int,float) or not low<=allocation[key]<float('inf')
+                   for key,low in (('cpus',2),('memory_gib',4))):
+                raise ValueError('Legacy acceptance native allocation mismatch')
+            native_ids.add((cluster,native))
+        ids.add(identifier);owners.add(record['owner'])
+    if evidence['schema'] == 3 and not managed_ids:
+        raise ValueError('Managed acceptance requires a managed member')
     if len(owners)!=1 or (smoke_owner is not None and owners!={smoke_owner}):
         raise ValueError('Acceptance owner mismatch')
 

@@ -356,7 +356,8 @@ class Acceptance:
             if record.get('owner')!=self.config['smoke_owner'] or record.get('result_sha256')!=digests[name]:
                 raise ValueError('Native/HTTP result owner or digest mismatch')
             record['mathematics_verified']=True
-        result={'schema':2,'matrix':'cpu-physics-v1','gpu_cells':[], 'sha':self.sha,
+        schema = 3 if any(r.get('execution_mode') == 'managed' for r in records.values()) else 2
+        result={'schema':schema,'matrix':'cpu-physics-v1','gpu_cells':[], 'sha':self.sha,
                 'worker_image':self.worker_image,'roles_healthy':sorted(release.ROLES),
                 'controller_progress':True,'cases':{name:True for name in cases()},'jobs':records}
         release.verify_acceptance(result,self.sha,worker_image=self.worker_image,smoke_owner=self.config['smoke_owner'])
