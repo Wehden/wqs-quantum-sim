@@ -30,6 +30,10 @@ def control(action, release, smoke_owner=''):
             if state['release'] != release or state['pending'] or not smoke_owner:
                 raise ValueError('Held, drained release and smoke identity required')
             db.execute('UPDATE release_control SET smoke_owner=? WHERE singleton=1', (smoke_owner,))
+        elif action == 'seal-smoke':
+            if state['release'] != release or state['pending']:
+                raise ValueError('Held and drained release required')
+            db.execute("UPDATE release_control SET smoke_owner='' WHERE singleton=1")
         elif action == 'open':
             if state['release'] != release or state['pending']:
                 raise ValueError('Held and drained release required')
@@ -41,7 +45,7 @@ def control(action, release, smoke_owner=''):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=['hold', 'status', 'smoke', 'open'])
+    parser.add_argument('action', choices=['hold', 'status', 'smoke', 'seal-smoke', 'open'])
     parser.add_argument('--release', required=True)
     parser.add_argument('--smoke-owner', default='')
     args = parser.parse_args()

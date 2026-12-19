@@ -227,6 +227,8 @@ class Deployer:
     def __init__(self, config):
         validate_config(config)
         self.config = config
+        self.managed_instance = None
+        self.dispatch_mode = 'legacy'
 
     def kube(self, *args, timeout=120):
         return run(['kubectl', '-n', self.config['namespace'], *args], timeout)
@@ -317,6 +319,10 @@ class Deployer:
                 result[role]['physics_enabled'] = next((e.get('value') for e in container.get('env',[]) if e['name']=='QSIM_PHYSICS_ENABLED'),None)
             if role in ('api', 'controller'):
                 result[role]['worker_image'] = next((e.get('value') for e in container.get('env', []) if e['name'] == 'QSIM_WORKER_IMAGE'), None)
+            if role == 'controller':
+                env = {e['name']: e.get('value') for e in container.get('env', [])}
+                result[role]['dispatch_mode'] = env.get('QSIM_DISPATCH_MODE', 'legacy')
+                result[role]['managed_instance'] = env.get('QSIM_MANAGED_INSTANCE')
         return result
 
     def apply(self, role, images, sha):
@@ -328,10 +334,43 @@ class Deployer:
                                 {'name':'QSIM_WORKER_IMAGE','value':images['worker'],'valueFrom':None}]
         if role == 'controller':
             container['env'] = [{'name': 'QSIM_WORKER_IMAGE', 'value': images['worker'], 'valueFrom': None}]
+            if self.managed_instance is not None:
+                container['env'] += [
+                    {'name': 'QSIM_DISPATCH_MODE', 'value': self.dispatch_mode, 'valueFrom': None},
+                    {'name': 'QSIM_MANAGED_INSTANCE', 'value': self.managed_instance, 'valueFrom': None},
+                ]
         patch = {'spec': {'template': {'metadata': {'annotations': {'wqsim-release-sha': sha}},
                   'spec': {'containers': [container]}}}}
         self.kube('patch', 'deployment', mapping['deployment'], '--type=strategic', '-p', json.dumps(patch))
         self.kube('rollout', 'status', 'deployment/' + mapping['deployment'], '--timeout=300s', timeout=320)
+
+    def verify_dispatch(self):
+        """Prove the running controller can read its owner-scoped queue."""
+        role = self.config['roles']['controller']
+        probe = (
+            'import os; from qsim.controller import _managed_config; '
+            'cli=_managed_config(); cli.queue(); '
+            'print(os.environ.get("QSIM_DISPATCH_MODE"), cli.scope)'
+        )
+        mode, scope = self.kube('exec', 'deployment/' + role['deployment'], '-c', role['container'],
+                                '--', 'python', '-c', probe).split()
+        if mode != self.dispatch_mode or not re.fullmatch(r'[0-9a-f]{64}', scope):
+            raise ValueError('Managed dispatcher readback mismatch')
+        return scope
+
+    def rehearse_dispatch_backout(self, sha, images, scope):
+        # With both public and smoke admissions closed, prove the same exact
+        # controller can route new work to legacy while retaining managed scope.
+        sealed = self.control('seal-smoke', sha)
+        if sealed['release'] != sha or sealed['pending'] or sealed['smoke_owner']:
+            raise ValueError('Sealed and drained admission required for backout rehearsal')
+        for mode in ('legacy', 'managed'):
+            self.wait_drain(sha)
+            self.dispatch_mode = mode
+            self.apply('controller', images, sha)
+            if self.verify_dispatch() != scope:
+                raise ValueError('Managed scope changed during backout rehearsal')
+        return {'legacy_route_verified': True, 'managed_route_restored': True, 'scope': scope}
 
     def cuda_canary(self, sha, image, native_sha, preflight):
         role = self.config['roles']['controller']
@@ -349,7 +388,7 @@ class Deployer:
         result['preflight'] = preflight
         return result
 
-    def deploy(self, root, sha, run_id, *, cuda_preflight=None):
+    def deploy(self, root, sha, run_id, *, cuda_preflight=None, managed_dispatch=False):
         if not re.fullmatch('[0-9a-f]{40}', sha) or not str(run_id).isdigit():
             raise ValueError('Invalid release identity')
         ci_run = github('actions/runs/' + str(run_id))
@@ -366,7 +405,11 @@ class Deployer:
                 if previous['status'] != 'verified':
                     raise ValueError('Prior deployment requires operator recovery')
                 if previous['sha'] == sha:
-                    verify_acceptance(previous['acceptance'], sha, worker_image=previous['images']['worker'], smoke_owner=self.config['smoke_owner'])
+                    verify_acceptance(previous['acceptance'], sha, worker_image=previous['images']['worker'],
+                                      smoke_owner=self.config['smoke_owner'],
+                                      managed_scope=previous.get('managed_scope'))
+                    if managed_dispatch and previous.get('dispatch_mode') != 'managed':
+                        raise ValueError('Release already verified with legacy dispatch; a new exact revision is required')
                     if bool(previous.get('cuda_canary')) != (cuda_preflight is not None):
                         raise ValueError('Release already verified in another mode')
                     if cuda_preflight is not None:
@@ -384,6 +427,14 @@ class Deployer:
                 validate_cuda_preflight(cuda_preflight)
             receipt = {'schema': 1, 'sha': sha, 'ci_run': str(run_id), 'status': 'preparing',
                        'started': time.time(), 'previous': self.capture(), 'artifacts': records}
+            old_controller = receipt['previous']['controller']
+            old_mode = old_controller.get('dispatch_mode', 'legacy')
+            if old_mode not in ('legacy', 'managed'):
+                raise ValueError('Unrecognized live dispatcher mode')
+            if managed_dispatch or old_mode == 'managed':
+                self.dispatch_mode = 'managed'
+                self.managed_instance = old_controller.get('managed_instance') or ('wqs-' + self.config['namespace'])
+                receipt['dispatch_mode'] = 'managed'
             write_record(receipt_path, receipt)
             try:
                 receipt['images'] = self.publish(root, records, sha)
@@ -407,6 +458,9 @@ class Deployer:
                 write_record(receipt_path, receipt)
                 for role in ('controller', 'observer', 'admin', 'api'):
                     self.apply(role, receipt['images'], sha)
+                if self.dispatch_mode == 'managed':
+                    receipt['managed_scope'] = self.verify_dispatch()
+                    write_record(receipt_path, receipt)
                 # Only the private verifier's identity may submit during acceptance.
                 self.control('smoke', sha)
                 if cuda_preflight is not None:
@@ -420,9 +474,16 @@ class Deployer:
                     receipt['status'] = 'deploying'
                     write_record(receipt_path, receipt)
                 verification = json.loads(run(self.config['verify_command'], None, env=evidence_env))
-                verify_acceptance(verification, sha, worker_image=receipt['images']['worker'], smoke_owner=self.config['smoke_owner'])
+                verify_acceptance(verification, sha, worker_image=receipt['images']['worker'],
+                                  smoke_owner=self.config['smoke_owner'],
+                                  managed_scope=receipt.get('managed_scope'))
                 receipt['acceptance'] = verification
                 self.wait_drain(sha)
+                if self.dispatch_mode == 'managed' and old_mode != 'managed':
+                    receipt['dispatch_backout'] = self.rehearse_dispatch_backout(
+                        sha, receipt['images'], receipt['managed_scope'])
+                if not current(sha):
+                    raise ValueError('Release superseded before admission open; hold retained')
                 receipt['status'] = 'acceptance_passed'
                 write_record(receipt_path, receipt)
                 self.control('open', sha)
@@ -530,7 +591,7 @@ PHYSICS_CASES = {
 SMOKE_CASES = CIRCUIT_CASES | set(PHYSICS_CASES)
 
 
-def verify_acceptance(evidence, sha, *, require_physics=True, worker_image=None, smoke_owner=None):
+def verify_acceptance(evidence, sha, *, require_physics=True, worker_image=None, smoke_owner=None, managed_scope=None):
     if (type(evidence) is not dict or evidence.get('sha')!=sha
             or evidence.get('controller_progress') is not True
             or evidence.get('roles_healthy')!=sorted(ROLES)
@@ -538,7 +599,7 @@ def verify_acceptance(evidence, sha, *, require_physics=True, worker_image=None,
             or any(value is not True for value in evidence['cases'].values())):
         raise ValueError('Complete exact-release live acceptance required')
     if type(evidence.get('schema',1)) is int and evidence.get('schema',1)==1:
-        if require_physics or set(evidence['cases'])!=CIRCUIT_CASES:
+        if require_physics or managed_scope is not None or set(evidence['cases'])!=CIRCUIT_CASES:
             raise ValueError('Historical circuit evidence cannot qualify physics')
         return
     image=evidence.get('worker_image')
@@ -576,11 +637,15 @@ def verify_acceptance(evidence, sha, *, require_physics=True, worker_image=None,
             raise ValueError('Acceptance native allocation mismatch')
         if record.get('execution_mode') == 'managed':
             managed = verify_managed_receipt(record, image, identifier, record['owner'])
+            if managed_scope is not None and managed[0] != managed_scope:
+                raise ValueError('Managed acceptance authority mismatch')
             if evidence['schema'] != 3 or managed in managed_ids or allocation['pod_uid'] in managed_pods:
                 raise ValueError('Managed acceptance member is duplicated or unversioned')
             managed_ids.add(managed)
             managed_pods.add(allocation['pod_uid'])
         else:
+            if managed_scope is not None:
+                raise ValueError('Managed Jobs evidence required for every release case')
             if (record.get('execution_mode') not in (None, 'legacy')
                     or not isinstance(cluster,str) or not re.fullmatch(r'qs-[0-9a-f]{20}',cluster)
                     or type(native) is not int or native<1 or (cluster,native) in native_ids):
@@ -617,7 +682,7 @@ def publish_version(config, sha, version):
              '-f', 'ref=' + tag, '-f', 'sha=' + sha])
     notes = ('Verified deployment of ' + sha + '.\n\nCI: https://github.com/' + REPOSITORY +
              '/actions/runs/' + record['ci_run'] + ('\nCircuit and CPU physics matrices passed live acceptance.\n'
-             if record['acceptance'].get('schema')==2 else '\nHistorical circuit-only acceptance; physics was not qualified.\n'))
+             if record['acceptance'].get('schema') in (2, 3) else '\nHistorical circuit-only acceptance; physics was not qualified.\n'))
     # Creating a release is explicit. Existing releases are never edited or retagged.
     tags = run(['gh', 'api', '--paginate', 'repos/' + REPOSITORY + '/releases', '--jq', '.[].tag_name']).splitlines()
     if version in tags:
@@ -650,9 +715,17 @@ def main():
                 return
             cuda_preflight = (os.environ.get('WQS_GPU_PREFLIGHT', '')
                               if cuda_requested(args.sha, os.environ.get('WQS_HELD_GPU_CANARY')) else None)
-            receipt = Deployer(config).deploy(args.artifacts, args.sha, args.run_id, cuda_preflight=cuda_preflight)
+            receipt = Deployer(config).deploy(
+                args.artifacts, args.sha, args.run_id, cuda_preflight=cuda_preflight,
+                managed_dispatch=os.environ.get('WQS_MANAGED_DISPATCH') == 'true',
+            )
             # Public receipt intentionally excludes private image names and inventory.
             public = {k: receipt[k] for k in ('schema', 'sha', 'ci_run', 'status')}
+            if receipt.get('dispatch_mode') == 'managed':
+                public['dispatch_mode'] = 'managed'
+                public['managed_cases_verified'] = len(receipt['acceptance']['jobs'])
+                if 'dispatch_backout' in receipt:
+                    public['dispatch_backout_verified'] = True
             if 'cuda_canary' in receipt:
                 public['held_cuda_verified'] = True
             Path('release-receipt.json').write_text(json.dumps(public) + '\n')

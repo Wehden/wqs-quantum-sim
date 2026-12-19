@@ -754,3 +754,69 @@ def test_managed_versioned_receipt_checks_image_allocation_and_unique_pod():
     changed['jobs']['clifft_stim']['retired_at'] = 5
     with pytest.raises(ValueError):
         release.verify_acceptance(changed, SHA)
+
+
+def managed_evidence(scope='f' * 64):
+    from qsim.controller import managed_job_name
+
+    result = evidence()
+    result['schema'] = 3
+    image = result['worker_image']
+    for i, job in enumerate(result['jobs'].values(), 1):
+        job.pop('cluster')
+        job.pop('native_job_id')
+        job.update(execution_mode='managed', managed_id=i, managed_scope=scope,
+                   managed_name=managed_job_name(scope, job['id'], job['owner']), terminal_at=5, retired_at=6)
+        job['allocation'].update(pod_uid=f'test-{i}', hostname='worker', cluster=f'test-owned-cluster-{i}',
+                                 observed_at=4, memory_bytes=4_000_000_000, storage_bytes=0, gpus=0,
+                                 runtime_digest=image.rsplit('@', 1)[1])
+    return result
+
+
+@pytest.mark.parametrize('scenario', ['success', 'legacy', 'foreign-scope', 'backout-failure'])
+def test_managed_cutover_keeps_hold_until_managed_acceptance_and_backout(
+    tmp_path, services, monkeypatch, scenario,
+):
+    deploy = Fake(config(tmp_path))
+    scope = 'f' * 64
+
+    def verify_dispatch():
+        deploy.calls.append('probe-' + deploy.dispatch_mode)
+        return scope if scenario != 'backout-failure' or deploy.dispatch_mode != 'legacy' else 'e' * 64
+
+    def control(action, sha):
+        result = Fake.control(deploy, action, sha)
+        result['smoke_owner'] = 'verifier' if action == 'smoke' else ''
+        return result
+
+    def run(args, *a, **kw):
+        if args == ['backup']:
+            deploy.calls.append('backup')
+            assert deploy.held
+            return json.dumps({'evidence_type': 'creation_result', 'created': True,
+                               'backup_id': kw['env']['WQS_BACKUP_SET_ID']})
+        deploy.calls.append('verify')
+        assert deploy.held
+        if scenario == 'legacy':
+            return json.dumps(evidence())
+        return json.dumps(managed_evidence(scope if scenario != 'foreign-scope' else 'e' * 64))
+
+    monkeypatch.setattr(deploy, 'verify_dispatch', verify_dispatch)
+    monkeypatch.setattr(deploy, 'control', control)
+    monkeypatch.setattr(release, 'run', run)
+    root = bundle(tmp_path)
+    if scenario != 'success':
+        with pytest.raises(ValueError):
+            deploy.deploy(root, SHA, '123', managed_dispatch=True)
+        assert deploy.held and 'open' not in deploy.calls
+        return
+    receipt = deploy.deploy(root, SHA, '123', managed_dispatch=True)
+    assert not deploy.held
+    assert receipt['dispatch_mode'] == 'managed'
+    assert receipt['dispatch_backout'] == {
+        'legacy_route_verified': True, 'managed_route_restored': True, 'scope': scope,
+    }
+    assert [step for step in deploy.calls if step.startswith('probe-') or step in
+            ('hold', 'backup', 'verify', 'seal-smoke', 'open')] == [
+        'hold', 'backup', 'probe-managed', 'verify', 'seal-smoke', 'probe-legacy', 'probe-managed', 'open',
+    ]

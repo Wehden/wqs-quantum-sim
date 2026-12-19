@@ -76,6 +76,32 @@ identities and are recorded separately. Docker backend IDs can differ; the
 archive config digest and loaded content checks establish portable identity. CI archives expire after 14 days; the
 private registry must retain qualified deployment/rollback images independently.
 
+## Managed Jobs cutover
+
+Set the protected release variable `WQS_MANAGED_DISPATCH=true` for the first
+Managed Jobs release. CD verifies exact-main CI artifacts, takes the release
+hold and drains existing jobs, and requires a fresh backup creation receipt
+before changing dispatch. The controller retains its private SkyPilot
+configuration and service identity. The production rollout must establish
+that the configured route reaches Laminarflow and that the observer's
+worker namespace matches the scheduler's Kubernetes placement namespace.
+
+Before opening admission, the release requires all 21 smoke cases to report
+successful managed job IDs, matching controller scope, numerical results,
+runtime images and retired allocations. A mixed or legacy matrix cannot
+qualify this release. The first cutover seals the smoke identity and rehearses
+switching the exact backed-up controller image to legacy dispatch and back
+to managed dispatch with zero pending jobs. Both states must retain the same
+managed reconciliation scope. Future releases inherit a live managed mode.
+
+The private release receipt retains per-case API admission and
+post-to-verified-result times. The result interval includes polling and
+artifact verification. The earlier qsim cold and ready-worker study used
+larger fixtures and SSE. Keep its measurements as historical context and
+use the same fixtures and client observation points for a matched comparison.
+An individual Managed Job provisions its own allocation; ready-worker reuse
+requires a separate SkyPilot pool decision.
+
 ## Private configuration contract
 
 Keep this JSON outside the repository, readable only by the deployment operator.
