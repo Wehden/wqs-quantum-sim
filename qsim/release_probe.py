@@ -101,7 +101,7 @@ def probe(sha, owner, job_ids, native=False, sky=None, worker_image=None):
         for name,job in selection.items():
             row = db.execute('SELECT j.*,d.cluster,d.launch_id,d.profile_json,d.native_job_id,'
                              'd.method,d.intent_at,d.managed_name,d.managed_id,d.managed_scope,'
-                             'd.managed_image,d.managed_status,d.managed_observed_at,'
+                             'd.managed_image,d.managed_status,d.managed_observed_at,d.managed_timing_json,'
                              'a.allocation_json,a.ambiguous,a.retired_at '
                              'FROM jobs j JOIN job_dispatch d ON d.job_id=j.id '
                              'LEFT JOIN managed_allocations a ON a.name=d.managed_name AND a.job_id=j.id '
@@ -206,6 +206,7 @@ def probe(sha, owner, job_ids, native=False, sky=None, worker_image=None):
                     execution_mode='managed', managed_name=job['managed_name'], managed_id=identifier,
                     managed_scope=scope, native_status='SUCCEEDED', terminal_at=terminal,
                     retired_at=retired, allocation={**allocation, 'backend': 'cpu'},
+                    native_times=json.loads(job['managed_timing_json'] or '{}'),
                 )
             if not legacy:
                 result['native_succeeded'] = True

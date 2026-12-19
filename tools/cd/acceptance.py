@@ -314,7 +314,7 @@ class Acceptance:
         before = self.probe()
         nonce = uuid.uuid4().hex
         pending = cases()
-        related = {};digests = {}
+        related = {};digests = {};timings = {}
         while pending:
             for name in list(pending):
                 body=pending[name]
@@ -325,7 +325,12 @@ class Acceptance:
                 if name not in self.jobs:
                     release.write_record(self.receipt_path, {'schema':2,'sha':self.sha,'status':'submitting',
                         'nonce':nonce,'next_case':name,'jobs':self.jobs})
+                    submitted = time.monotonic()
                     job=json.loads(self.request('/api/jobs',body,f'release:{self.sha}:{nonce}:{name}'))['id']
+                    timings[name] = {
+                        'submitted': submitted,
+                        'admission_seconds': time.monotonic() - submitted,
+                    }
                     if not re.fullmatch(r'[0-9a-f]{32}',job) or job in self.jobs.values():
                         raise ValueError('Invalid smoke job identity')
                     self.jobs[name]=job
@@ -339,6 +344,8 @@ class Acceptance:
                     artifact=self.request('/api/jobs/'+job+'/result')
                     related[name]=verify_result(body,state['summary'],artifact,name=name,related=related) or {}
                     digests[name]=hashlib.sha256(artifact).hexdigest()
+                    timing = timings[name]
+                    timing['verified_result_seconds'] = time.monotonic() - timing.pop('submitted')
                     pending.pop(name)
             if pending:time.sleep(2)
         while not self.probe()['cleaned']:
@@ -360,6 +367,11 @@ class Acceptance:
         result={'schema':schema,'matrix':'cpu-physics-v1','gpu_cells':[], 'sha':self.sha,
                 'worker_image':self.worker_image,'roles_healthy':sorted(release.ROLES),
                 'controller_progress':True,'cases':{name:True for name in cases()},'jobs':records}
+        if schema == 3:
+            result['api_timings'] = {
+                'method': 'POST through polled terminal state and verified NPZ',
+                'cases': timings,
+            }
         release.verify_acceptance(result,self.sha,worker_image=self.worker_image,smoke_owner=self.config['smoke_owner'])
         release.write_record(self.receipt_path,{**result,'job_ids':self.jobs,'status':'verified'})
         return result

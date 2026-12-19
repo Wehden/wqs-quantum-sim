@@ -447,9 +447,13 @@ def test_managed_submit_and_http_replay(client, sky, managed_cli, managed_transp
     assert dispatch(job)['managed_id'] == 71
     assert dispatch(job)['managed_status'] is None
     assert client.post('/api/jobs', headers=headers, json=request).json()['id'] == job
-    managed_transport.queue_rows = [managed_row(job, status='RUNNING')]
+    managed_transport.queue_rows = [managed_row(job, status='RUNNING', submitted_at=4,
+                                                 start_at=5, job_duration=1, end_at=None)]
     managed_tick(managed_cli)
     assert status(client, job) == 'RUNNING'
+    assert json.loads(dispatch(job)['managed_timing_json']) == {
+        'submitted_at': 4, 'start_at': 5, 'job_duration': 1,
+    }
     assert dispatch(job)['managed_status'] == 'RUNNING'
     assert dispatch(job)['managed_observed_at'] is not None
     assert dispatch(job)['intent'] is None
@@ -681,3 +685,16 @@ def test_managed_mode_drains_claimed_legacy_work(client, sky, managed_cli, manag
     assert dispatch(managed)['managed_id'] == 71
     assert managed_transport.calls == ['launch']
     assert [call[0] for call in sky.calls] == ['launch']
+
+
+@pytest.mark.parametrize('payload', ['[]', '{"job_ids":[71]}'])
+def test_managed_json_accepts_sky_config_advisory_only(payload):
+    advisory = (
+        'The following keys (["allowed_clouds"]) have different values in the client SkyPilot '
+        'config with the server and will be ignored. Remove these keys to disable this warning. '
+        'If you want to specify it, please modify it on server side or contact your administrator.\n'
+    )
+    assert controller.managed_json(advisory + payload) == json.loads(payload)
+    assert controller.managed_json(payload) == json.loads(payload)
+    with pytest.raises(ValueError):
+        controller.managed_json('unexpected text\n' + payload)

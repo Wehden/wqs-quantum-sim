@@ -3,6 +3,7 @@ import copy
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -105,6 +106,22 @@ def _valid_managed_id(job_id):
     return type(job_id) is int and 0 < job_id < 2**63
 
 
+def managed_json(output):
+    # SkyPilot 0.14.x can emit this CLI compatibility advisory on stdout
+    # before its JSON even when --output json was explicitly requested.
+    advisory = re.compile(
+        r'The following keys \(\[[^\r\n]*\]\) have different values in the client SkyPilot '
+        r'config with the server and will be ignored\. Remove these keys to disable this warning\. '
+        r'If you want to specify it, please modify it on server side or contact your administrator\.'
+    )
+    while True:
+        line, separator, rest = output.lstrip().partition('\n')
+        plain = re.sub(r'\x1b\[[0-9;]*m', '', line).strip()
+        if not separator or not advisory.fullmatch(plain):
+            return json.loads(output)
+        output = rest
+
+
 class ManagedCLI:
     """Invoke the installed CLI under the existing controller identity."""
 
@@ -139,7 +156,7 @@ class ManagedCLI:
             path = Path(directory) / 'task.yaml'
             path.write_text(task)
             secrets = ('--secret', 'QSIM_JOB_TOKEN') if token is not None else ()
-            response = json.loads(self._invoke(
+            response = managed_json(self._invoke(
                 'launch', '--yes', '--detach-run', '--output', 'json', '--name', name,
                 *secrets, str(path), token=token,
             ))
@@ -150,7 +167,7 @@ class ManagedCLI:
 
     def queue(self):
         # --all removes the display limit. The CLI's default is owner-scoped.
-        rows = json.loads(self._invoke('queue', '--all', '--output', 'json'))
+        rows = managed_json(self._invoke('queue', '--all', '--output', 'json'))
         if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
             raise ValueError('Invalid Managed Jobs queue response')
         return rows
@@ -244,14 +261,17 @@ def _owned_native_row(cli, row, by_name, by_id):
     return native
 
 
-def _record_managed_observation(row, managed_id, state):
+def _record_managed_observation(row, native):
     """Reconcile native terminal status atomically with the callback result."""
+    managed_id, state = native['job_id'], native['status']
+    timing = {key: value for key in ('submitted_at', 'start_at', 'end_at', 'job_duration')
+              if type(value := native.get(key)) in (int, float) and 0 <= value < math.inf}
     now = time.time()
     with store.connect() as db:
         changed = db.execute(
-            "UPDATE job_dispatch SET managed_id=?, managed_status=?, managed_observed_at=?, intent=NULL "
-            "WHERE job_id=? AND managed_scope=? AND (managed_id IS NULL OR managed_id=?)",
-            (managed_id, state, now, row['id'], row['managed_scope'], managed_id),
+            "UPDATE job_dispatch SET managed_id=?, managed_status=?, managed_observed_at=?, intent=NULL, "
+            "managed_timing_json=? WHERE job_id=? AND managed_scope=? AND (managed_id IS NULL OR managed_id=?)",
+            (managed_id, state, now, json.dumps(timing), row['id'], row['managed_scope'], managed_id),
         ).rowcount
         if not changed:
             return False
@@ -287,9 +307,8 @@ def reconcile_managed(cli, rows):
         if native is None:
             continue
         try:
-            managed_id, state = native['job_id'], native['status']
-            if _record_managed_observation(row, managed_id, state):
-                cli.cancel(managed_id)
+            if _record_managed_observation(row, native):
+                cli.cancel(native['job_id'])
         except Exception as exc:
             log.warning('Managed job reconciliation pending for %s (%s)', row['id'], type(exc).__name__)
 

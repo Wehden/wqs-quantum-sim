@@ -43,3 +43,22 @@ def test_invalid_release_does_not_change_admission(client):
     with pytest.raises(ValueError):
         release_control.control('hold', 'main')
     assert release_control.control('status', SHA)['release'] == ''
+
+
+def test_seal_smoke_preserves_release_and_requires_drain(client):
+    from qsim import release_control, store
+    from test_service import submit
+
+    sha = 'a' * 40
+    release_control.control('hold', sha)
+    release_control.control('smoke', sha, 'alice')
+    identifier = submit(client)
+    with pytest.raises(ValueError, match='drained'):
+        release_control.control('seal-smoke', sha)
+    with store.connect() as db:
+        db.execute("UPDATE jobs SET cleaned=1 WHERE id=?", (identifier,))
+    assert release_control.control('seal-smoke', sha) == {
+        'protocol': 1, 'release': sha, 'smoke_owner': '', 'pending': 0,
+    }
+    response = client.post('/api/jobs', headers=auth(), json={'circuit': 'M 0'})
+    assert response.status_code == 503

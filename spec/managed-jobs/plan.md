@@ -151,6 +151,17 @@ CLI and queue contract. TASK-044 receives the frozen dispatch schema before
 integration. TASK-045 needs both implementations, their joined acceptance
 results and review of this deployment design.
 
+## Cutover protocol (TASK-045)
+
+The protected release uses the current controller identity and exact CI
+images. The first managed rollout must pass the existing backup gate and
+the complete managed smoke matrix. The release takes and retains the
+admission hold while it verifies placement, image, artifact and retirement
+for each owned ID. Before opening, it confirms the main revision again and
+rehearses the compatible dispatch-mode backout with all admissions sealed.
+The verified receipt preserves the backout result and per-case API timings.
+The live receipt and a matched timing comparison remain required evidence.
+
 ## Definition of done
 
 - [x] Implement submission and reconciliation using the configured SkyPilot Managed Jobs authority.

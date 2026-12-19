@@ -48,6 +48,7 @@ def init():
             'managed_name': 'TEXT', 'managed_id': 'INTEGER', 'managed_scope': 'TEXT',
             'managed_status': 'TEXT', 'managed_observed_at': 'REAL',
             'managed_image': 'TEXT', 'managed_task_digest': 'TEXT',
+            'managed_timing_json': 'TEXT',
         }
         for name, declaration in additions.items():
             if name not in columns:
