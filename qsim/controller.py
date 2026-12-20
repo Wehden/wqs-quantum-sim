@@ -10,9 +10,9 @@ import shutil
 import subprocess
 import tempfile
 import time
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from pathlib import Path
-from threading import Thread
+from threading import Lock, Thread
 from urllib.parse import urlsplit
 from . import managed_evidence, settings, store
 
@@ -316,21 +316,32 @@ def reconcile_managed(cli, rows):
 class ManagedDispatcher:
     """Keep detached submission and queue observation off the heartbeat loop."""
 
+    # Local CLI processes share the controller's memory with queue observation.
+    # Each slot is released on acknowledgement, independent of job lifetime.
+    LAUNCH_CLIENTS = 3
+
     def __init__(self, cli):
         self.cli = cli
-        self.submission = None
+        self.submissions = []
         self.observation = None
-        self.submitting_id = None
+        self._lock = Lock()
+        self._pending = OrderedDict()
+        self._submitting = set()
 
-    def _submit(self, rows):
-        for row in rows:
-            self.submitting_id = row['id']
+    def _submit(self):
+        while True:
+            with self._lock:
+                if not self._pending:
+                    return
+                job_id, row = self._pending.popitem(last=False)
+                self._submitting.add(job_id)
             try:
                 submit_managed(self.cli, row)
             except Exception as exc:
-                log.warning('Managed job submission pending for %s (%s)', row['id'], type(exc).__name__)
+                log.warning('Managed job submission pending for %s (%s)', job_id, type(exc).__name__)
             finally:
-                self.submitting_id = None
+                with self._lock:
+                    self._submitting.remove(job_id)
 
     def _observe(self, rows):
         try:
@@ -339,19 +350,22 @@ class ManagedDispatcher:
             log.warning('Managed job queue unavailable (%s)', type(exc).__name__)
 
     def tick(self, new, existing):
-        # A stalled CLI call cannot block the heartbeat or the other operation.
-        # These threads limit local client calls, independently of native job capacity.
-        # A live submitter records its acknowledgement before queue adoption can act.
-        submitting_id = self.submitting_id
-        existing = [row for row in existing if row['id'] != submitting_id]
-        for field, operation, rows in (
-            ('observation', self._observe, existing), ('submission', self._submit, new),
-        ):
-            thread = getattr(self, field)
-            if rows and (thread is None or not thread.is_alive()):
-                thread = Thread(target=operation, args=(rows,), daemon=True)
-                setattr(self, field, thread)
-                thread.start()
+        # Only the heartbeat thread starts workers. Recheck each snapshot
+        # transactionally in submit_managed before making any remote call.
+        with self._lock:
+            existing = [row for row in existing if row['id'] not in self._submitting]
+            for row in new:
+                if row['id'] not in self._submitting:
+                    self._pending[row['id']] = row
+            pending = len(self._pending)
+        if existing and (self.observation is None or not self.observation.is_alive()):
+            self.observation = Thread(target=self._observe, args=(existing,), daemon=True)
+            self.observation.start()
+        self.submissions = [thread for thread in self.submissions if thread.is_alive()]
+        for _ in range(min(pending, self.LAUNCH_CLIENTS - len(self.submissions))):
+            thread = Thread(target=self._submit, daemon=True)
+            thread.start()
+            self.submissions.append(thread)
 
 
 def sky_client():
