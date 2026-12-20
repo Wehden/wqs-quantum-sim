@@ -58,6 +58,14 @@ length. Commit the submission intent before the CLI call. Keep the public
 job ID and its callback token through SkyPilot recovery. The immutable
 task uses the existing execution profile and callback protocol.
 
+Run three concurrent `sky jobs launch` clients in the controller and keep
+queue observation independent. The controller has 1 GiB of memory and a
+local CLI help invocation peaked at 151 MiB RSS. This is a starting estimate
+for client memory, pending measurement during release. Each client takes
+the next queued submission as soon as its CLI call returns. SkyPilot owns
+job concurrency and placement. Exclude every in-flight submission from
+queue adoption until its call returns or the dispatcher restarts.
+
 Use detached `--output json` job IDs and `--secret` with the per-job
 callback token inherited from the environment. The command line carries the
 variable name. Retain the synthetic job's redaction checks for the production

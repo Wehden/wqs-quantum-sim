@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import sqlite3
 import subprocess
-from threading import Event
+from threading import Event, current_thread
 import time
 from types import SimpleNamespace
 import numpy as np
@@ -402,7 +402,7 @@ def managed_tick(cli, *, new=True):
     """Run both background operations to completion for deterministic assertions."""
     dispatcher = controller.ManagedDispatcher(cli)
     controller.tick(dispatcher, route_managed=new)
-    for thread in (dispatcher.observation, dispatcher.submission):
+    for thread in (dispatcher.observation, *dispatcher.submissions):
         if thread is not None:
             thread.join(5)
             assert not thread.is_alive()
@@ -611,9 +611,65 @@ def test_managed_stalled_submission_does_not_block_queue_or_resubmit(
         assert managed_transport.calls.count('launch') == 2
     finally:
         release.set()
-        dispatcher.submission.join(5)
+        for thread in dispatcher.submissions:
+            thread.join(5)
         dispatcher.observation.join(5)
     assert dispatch(second)['managed_id'] == 72
+
+
+def test_concurrent_managed_launches_refill_and_reconcile(client, sky, managed_cli, managed_transport, monkeypatch):
+    jobs = [submit(client) for _ in range(20)]
+    dispatcher = controller.ManagedDispatcher(managed_cli)
+    entered = [Event() for _ in jobs]
+    release = Event()
+    calls = []
+    drainers = []
+    original = managed_transport.__call__
+
+    def transport(args, **kwargs):
+        if args[2] != 'launch':
+            return original(args, **kwargs)
+        job = json.loads(Path(args[-1]).read_text())['envs']['QSIM_JOB_URL'].split('/')[-1]
+        index = jobs.index(job)
+        assert_managed_task(job, args, kwargs['env'])
+        calls.append(job)
+        if index == 19:
+            drainers.append(current_thread())
+        entered[index].set()
+        if index < 2:
+            release.wait()
+        if index == 3:
+            raise OSError('lost acknowledgement')
+        return SimpleNamespace(stdout=json.dumps({'job_ids': [100 + index]}))
+
+    monkeypatch.setattr(controller.subprocess, 'run', transport)
+    try:
+        controller.tick(dispatcher, route_managed=True)
+        # Two CLI replies are held. The third client drains the whole backlog
+        # including a lost acknowledgement without a second heartbeat.
+        assert all(event.wait(5) for event in entered)
+        drainers[0].join(5)
+        assert not drainers[0].is_alive()
+        managed_transport.queue_rows = [
+            managed_row(job, job_id=(900 if i < 2 else 100) + i, status='RUNNING')
+            for i, job in enumerate(jobs)
+        ]
+        later = submit(client)
+        jobs.append(later)
+        entered.append(Event())
+        controller.tick(dispatcher, route_managed=True)
+        assert entered[-1].wait(5)
+        dispatcher.observation.join(5)
+        assert all(dispatch(job)['managed_id'] is None for job in jobs[:2])
+        assert dispatch(jobs[3])['managed_id'] == 103
+        assert status(client, jobs[3]) == 'RUNNING'
+    finally:
+        release.set()
+        for thread in dispatcher.submissions:
+            thread.join(5)
+            assert not thread.is_alive()
+    assert sorted(calls) == sorted(jobs)
+    assert [dispatch(job)['managed_id'] for job in jobs] == list(range(100, 121))
 
 
 def test_managed_additive_migration_preserves_legacy_dispatch(tmp_path, monkeypatch):
