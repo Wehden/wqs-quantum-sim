@@ -19,6 +19,10 @@ CUDA_TARGET = 'worker-qsim-cuda'
 ROLES = {'api': 'api', 'admin': 'api', 'controller': 'controller', 'observer': 'controller'}
 
 
+class BackupToolsError(ValueError):
+    """The mounted backup configuration and installed tools could not be verified."""
+
+
 class BootstrapRequiredError(ValueError):
     """Bootstrap gate refusal with a fixed, public-safe CLI diagnostic."""
 
@@ -233,6 +237,16 @@ class Deployer:
     def kube(self, *args, timeout=120):
         return run(['kubectl', '-n', self.config['namespace'], *args], timeout)
 
+    def preflight_backup_tools(self):
+        # Keep the hosted gate independent of the private runner's backup dependencies.
+        try:
+            result = run([sys.executable, '-m', 'tools.backup.live', '--check-tools',
+                          '--config', '/private/backup/config.json'])
+        except (OSError, subprocess.SubprocessError, UnicodeError):
+            raise BackupToolsError from None
+        if result != 'backup-tools-verified':
+            raise BackupToolsError
+
     def preflight_secrets(self):
         # kubectl retrieves the object internally, but emits only nonempty key
         # names. Neither encoded values nor raw diagnostics reach release logs.
@@ -419,6 +433,7 @@ class Deployer:
             if not current(sha):
                 raise ValueError('Release superseded')
             self.preflight_secrets()
+            self.preflight_backup_tools()
             # This must fail on old application versions, before publishing or mutation.
             state = self.control('status', sha)
             if state['protocol'] != 1 or state['release']:
@@ -729,6 +744,8 @@ def main():
             if 'cuda_canary' in receipt:
                 public['held_cuda_verified'] = True
             Path('release-receipt.json').write_text(json.dumps(public) + '\n')
+    except BackupToolsError:
+        raise SystemExit('Release blocked [backup_tools]: verify the runner binaries and approved backup pins') from None
     except BootstrapRequiredError:
         raise SystemExit('Release blocked [bootstrap_required]: bootstrap verification required; '
                          'complete and record bootstrap acceptance before promotion') from None

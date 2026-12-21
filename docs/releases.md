@@ -57,6 +57,12 @@ merely to clear this message. Backup creation/readback evidence alone does not
 complete application acceptance. Other unclassified errors retain the redacted
 exception-type diagnostic to avoid exposing private configuration.
 
+A new release also checks both installed backup tools against the same
+`/private/backup/config.json` projection used by the private backup hook.
+`Release blocked [backup_tools]` leaves the previous ledger, published images
+and admission untouched. Check the mount and [runner build inputs](deployment-runner.md#runner-and-kubernetes-configuration)
+before retrying. A verified same-revision replay still returns its receipt.
+
 ## Eligibility and artifact identity
 
 Only successful CI **push** runs for the same repository's current main SHA are
