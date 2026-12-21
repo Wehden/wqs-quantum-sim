@@ -92,14 +92,15 @@ def monitor(api,attempt,parent,run_id,started):
     require(unique(api,attempt,parent)==run_id, 'Producer became ambiguous')
     image = final_jobs(api,attempt,run)
     if not image.get('runner_id'):
-        if (not assigned and run['conclusion']=='success' and image['conclusion']=='skipped'
-                and image.get('runner_id')==0 and not image.get('runner_name') and not image.get('steps')):
+        require({'runner_id','runner_name','steps'}<=image.keys() and image['steps']==[]
+                and (image['runner_id'] is None or type(image['runner_id']) is int and image['runner_id']==0)
+                and image['runner_name'] in (None,''),'Unassigned inventory incomplete')
+        if (not assigned and run['conclusion']=='success' and image['conclusion']=='skipped'):
             from tools.ci.image_artifacts import capacity_marker
             capacity_marker(api,attempt,run_id)
             return 'busy slot'
         require(not assigned and expired and accepted and run['conclusion']=='cancelled'
-                and image['conclusion']=='cancelled' and image.get('runner_id')==0
-                and not image.get('runner_name') and not image.get('steps'),
+                and image['conclusion']=='cancelled',
                 'Cannot prove unassigned expiry')
         return 'unassigned expiry'
     return run,image

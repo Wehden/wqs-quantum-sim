@@ -137,6 +137,11 @@ def test_assignment_expiry_races(monkeypatch):
         monkeypatch.setattr(control,'cancel',lambda *a:(dict(child,status='completed',conclusion='cancelled'),accepted))
         return control.monitor(fake(data),attempt,data['/actions/runs/1'],5,0)
     assert expire()=='unassigned expiry'
+    image.update(runner_id=None,runner_name=None)
+    assert expire()=='unassigned expiry'
+    image.pop('runner_id')
+    with pytest.raises(ValueError): expire()
+    image['runner_id']=None
     with pytest.raises(ValueError): expire(False)
     image['steps']=[dict(name='checkout')]
     with pytest.raises(ValueError): expire()
