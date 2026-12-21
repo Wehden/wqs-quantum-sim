@@ -134,6 +134,14 @@ def test_worker_image_gate_runs_whole_joined_release_and_example_modules():
 
 def test_runner_paths_and_required_receipt_artifact_remain_explicit():
     jobs=yaml.safe_load((ROOT/'.github/workflows/ci.yml').read_text())['jobs']
+    if 'image' in jobs:
+        image = jobs['image']
+        assert image['runs-on']['group']=='wqs-image-ci'
+        assert any('bash tools/ci/check-release.sh' in step.get('run','') for step in image['steps'])
+        assert any(step.get('run')=='bash tools/ci/check-deployment-runner.sh' for step in image['steps'])
+        upload=next(step for step in image['steps'] if step.get('with',{}).get('path')=='candidate/test-results/physics-joined.xml')
+        assert upload['if']=='always()' and upload['with']['if-no-files-found']=='error'
+        return
     assert jobs['local']['runs-on']==['self-hosted','Linux','X64','wqs-ci-local']
     for name in ('local','hosted'):
         assert any(step.get('run')=='bash tools/ci/check.sh' for step in jobs[name]['steps'])

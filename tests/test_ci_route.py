@@ -59,6 +59,10 @@ def test_workflow_wires_status_and_new_pool_without_changing_image_lane():
     from pathlib import Path
     import yaml
     jobs = yaml.safe_load(Path('.github/workflows/ci.yml').read_text())['jobs']
+    if 'image' in jobs:
+        assert jobs['validate']['steps'][1]['env']['WQS_DOCKER_CI_STATUS'] == '${{ vars.WQS_DOCKER_CI_STATUS }}'
+        assert 'route' not in jobs
+        return
     assert jobs['route']['steps'][1]['env']['CI_LOCAL_RUNNER_STATUS'] == '${{ vars.CI_LOCAL_RUNNER_STATUS }}'
     assert jobs['local']['runs-on'] == ['self-hosted', 'Linux', 'X64', 'wqs-ci-local']
     assert jobs['worker-image']['runs-on'] == 'ubuntu-24.04'
@@ -71,6 +75,11 @@ def test_final_gate_reports_paths_and_never_masks_hosted_failure(tmp_path):
     from pathlib import Path
     import yaml
     workflow=yaml.safe_load(Path('.github/workflows/ci.yml').read_text())
+    if 'image' in workflow['jobs']:
+        assert 'result' not in workflow['jobs']
+        assert "needs.validate.result == 'success'" in workflow['jobs']['image']['if']
+        assert not any('continue-on-error' in step for step in workflow['jobs']['image']['steps'])
+        return
     script=workflow['jobs']['result']['steps'][0]['run'].split("<<'PY'\n",1)[1].rsplit('\nPY',1)[0]
     for route,local,hosted,route_result,image,passed in [
         ('local','success','skipped','success','success',True),
@@ -99,6 +108,11 @@ class WorkflowTrustBoundaryTests(unittest.TestCase):
     def test_fork_cannot_execute_checkout_router_or_force_local_lane(self):
         import re
         workflow = (ROOT / '.github/workflows/ci.yml').read_text()
+        if '  image:' in workflow:
+            self.assertNotIn('pull_request:', workflow)
+            self.assertIn('needs: validate', workflow)
+            self.assertIn('labels: ${{ needs.validate.outputs.generation }}', workflow)
+            return
         gate = re.search(r'- id: choose\n        if: (.*)', workflow)[1]
         local = workflow.split('  attempt:', 1)[1].split('    runs-on:', 1)[0]
         local_gate = re.search(r'    if: >-\n(.*)', local, re.S)[1].strip()

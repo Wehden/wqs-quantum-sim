@@ -207,6 +207,10 @@ def test_dispatch_intent_written_before_post():
 def test_workflow_signal_and_cleanup_contract():
     import yaml
     workflow=yaml.safe_load((Path(__file__).parents[1]/'.github/workflows/ci.yml').read_text())
+    if 'image' in workflow['jobs']:
+        assert 'attempt' not in workflow['jobs'] and 'actions: write' not in str(workflow)
+        assert '!cancelled()' in workflow['jobs']['image']['if']
+        return
     steps=workflow['jobs']['attempt']['steps']
     assert next(s for s in steps if s.get('id')=='attempt')['run'].startswith('exec python3 ')
     cleanup_step=next(s for s in steps if '--cleanup' in s.get('run',''))
