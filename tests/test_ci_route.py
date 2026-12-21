@@ -86,6 +86,9 @@ def test_final_gate_reports_paths_and_never_masks_hosted_failure(tmp_path):
     ]:
         report=tmp_path/'summary.md';report.write_text('')
         env={**os.environ,'IMAGE_RESULT':image,'ROUTE':route,'ATTEMPT_RESULT':'success','ATTEMPT_OUTCOME':local,'ATTEMPT_LANE':'hosted' if local=='capacity_unavailable' else 'local','HOSTED_RESULT':hosted,'ROUTE_RESULT':route_result,'GITHUB_STEP_SUMMARY':str(report)}
+        env.update(CONTROL='skipped',IMAGE_LANE='',IMAGE_REASON='',CLEANUP='',TRANSFER='skipped',
+                   VERIFIED='',REQUESTED='',ENABLED='false')
+        if route=='hosted': env.update(ATTEMPT_RESULT='skipped')
         result=subprocess.run([sys.executable,'-c',script],env=env,capture_output=True,text=True)
         assert (result.returncode==0)==passed,result.stderr
         assert 'Local' in report.read_text() and 'GitHub-hosted' in report.read_text()
@@ -141,3 +144,36 @@ def test_four_slot_rollout_preserves_two_slot_compatibility():
         assert not available(json.dumps(value), NOW)
     assert not available(json.dumps(dict(schema=1, observed_at=NOW, capacity=4,
                                         online=5, busy=4, idle=1)), NOW)
+
+
+@pytest.mark.parametrize('changes,passed', [
+    ({},True),
+    ({'IMAGE_RESULT':'success'},False),
+    ({'VERIFIED':''},False),
+    ({'TRANSFER':'failure'},False),
+    ({'IMAGE_JOB':''},False),
+    ({'CLEANUP':'unused'},False),
+    ({'CONTROL':'cancelled'},False),
+    ({'ATTEMPT_OUTCOME':'failure'},False),
+    ({'HOSTED_RESULT':'success'},False),
+    ({'ATTEMPT_LANE':'hosted'},False),
+    ({'HOSTED_RESULT':'success','ATTEMPT_LANE':'hosted','ATTEMPT_OUTCOME':'capacity_unavailable'},True),
+    ({'CLEANUP':'unused','IMAGE_RESULT':'success','TRANSFER':'skipped','IMAGE_LANE':'hosted','VERIFIED':''},True),
+    ({'CLEANUP':'retired','IMAGE_RESULT':'success','TRANSFER':'skipped','IMAGE_LANE':'hosted','VERIFIED':''},False),
+])
+def test_image_result_requires_single_execution_and_verified_retirement(tmp_path,changes,passed):
+    import os
+    import subprocess
+    import sys
+    import yaml
+    workflow=yaml.safe_load(Path('.github/workflows/ci.yml').read_text())
+    script=workflow['jobs']['result']['steps'][0]['run'].split("<<'PY'\n",1)[1].rsplit('\nPY',1)[0]
+    report=tmp_path/'result'
+    env=dict(os.environ, ROUTE='local', ROUTE_RESULT='success', ATTEMPT_RESULT='success',
+             ATTEMPT_OUTCOME='success', ATTEMPT_LANE='local', HOSTED_RESULT='skipped',
+             IMAGE_CHILD='42', IMAGE_JOB='22', IMAGE_RUNNER='12', IMAGE_REASON='assigned',
+             CONTROL='success', IMAGE_LANE='local', CLEANUP='retired', TRANSFER='success',
+             VERIFIED='true', IMAGE_RESULT='skipped', GITHUB_STEP_SUMMARY=str(report))
+    result=subprocess.run([sys.executable,'-c',script],env={**env,**changes},capture_output=True,text=True)
+    assert (result.returncode==0)==passed,result.stderr
+    assert 'Images and deployment runner' in report.read_text()
