@@ -39,7 +39,7 @@ spec:
           type: RuntimeDefault
       initContainers:
         - name: owner
-          image: laminarflow:30500/wqs/ci-runner@sha256:17fec9e20e50023882509aae2c52b536fead249c1e5bab4948daca712d678562
+          image: laminarflow:30500/wqs/ci-runner@sha256:53063000a5a3f38eb5e980e932d079a9bf125d5b83588b87130f7b42bb5a4a62
           command: [chown, '1001:1001', /runner]
           securityContext:
             runAsUser: 0
@@ -52,7 +52,7 @@ spec:
               mountPath: /runner
       containers:
         - name: runner
-          image: laminarflow:30500/wqs/ci-runner@sha256:17fec9e20e50023882509aae2c52b536fead249c1e5bab4948daca712d678562
+          image: laminarflow:30500/wqs/ci-runner@sha256:53063000a5a3f38eb5e980e932d079a9bf125d5b83588b87130f7b42bb5a4a62
           env:
             - name: RUNNER_NAME
               valueFrom:

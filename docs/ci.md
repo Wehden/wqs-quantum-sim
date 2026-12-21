@@ -1,8 +1,8 @@
 # CI and local validation
 
 The workflow follows CFD Playground's routing pattern: trusted main pushes and
-same-repository pull requests prefer the four-slot local Linux AMD64 pool when fresh status reports an idle slot. Fork pull requests and manual dispatches from non-main branches use GitHub’s
-hosted Ubuntu lane. The four runners run on Standpunkt and carry the dedicated `wqs-ci-local` label.
+same-repository pull requests prefer the local Linux AMD64 pool when fresh status reports an idle slot. Fork pull requests and manual dispatches from non-main branches use GitHub’s
+hosted Ubuntu lane. The two active runners run on Standpunkt and carry the dedicated `wqs-ci-local` label.
 The workflow names both lanes, marks the unused lane skipped, and writes the
 selection and reason to its run summary.
 
@@ -109,6 +109,18 @@ ordinary-CI security boundary in namespace `wqs-ci`, with a new StatefulSet name
 8 GiB PVC (`data-wqs-ci-0` and `data-wqs-ci-1`). The entrypoint refuses to start
 with cached registration belonging to another slot. It removes the short-lived
 registration token from the runner process environment after setup.
+
+For an existing two-slot pool, update only the `owner` init container and
+`runner` image references to the same digest. The example stages a future
+four-slot resource profile. Applying it wholesale would change the current
+pool size and per-slot reservations. Keep the existing PVCs and registration
+IDs. The current entrypoint accepts only slots 0 and 1.
+
+Use a rolling-update partition of 1 while updating idle slot 1, then verify
+its GitHub ID, `wqs-ci-local` label, listener version and online status. Wait
+until slot 0 is idle before returning the partition to 0. Repeat the checks
+for slot 0. If a listener fails, stop and restore the previous image digest
+for both containers, keeping the same PVCs and checking idle state first.
 
 Build from the reviewed commit:
 
