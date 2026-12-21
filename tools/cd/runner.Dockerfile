@@ -4,7 +4,7 @@ FROM ghcr.io/astral-sh/uv:0.11.6 AS uv
 FROM rust:1.90-bookworm@sha256:3914072ca0c3b8aad871db9169a651ccfce30cf58303e5d6f2db16d1d8a7e58f AS age-plugin
 RUN apt-get update && apt-get install -y --no-install-recommends libpcsclite-dev pkg-config && rm -rf /var/lib/apt/lists/*
 RUN git clone https://github.com/str4d/age-plugin-yubikey.git /src && cd /src && git checkout --detach 9329e31dd3d0819d5d7b739aef59e455e10fcfa1 && cargo build --release --locked
-FROM ghcr.io/actions/actions-runner@sha256:e5496277be5d09bc968b3d64911b74e219ac4a3f2edce956a3ecf9271bea1ef4
+FROM ghcr.io/actions/actions-runner:2.339.1@sha256:c42d2486c3e48af611257202bf1616cceaa916d5b56d5a1c84a5a138d206e84f
 USER root
 RUN apt-get update && apt-get install -y --no-install-recommends python3.12 python3.12-venv gh ca-certificates curl libpcsclite1 && rm -rf /var/lib/apt/lists/*
 COPY --from=uv /uv /usr/local/bin/uv

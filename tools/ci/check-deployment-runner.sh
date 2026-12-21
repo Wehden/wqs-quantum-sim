@@ -4,6 +4,10 @@ image="wqs-deployer-check:${GITHUB_SHA:-local}-$$"
 trap 'docker image rm "$image" >/dev/null' EXIT
 docker build -f tools/cd/runner.Dockerfile -t "$image" .
 # No registration, cluster credential, Docker socket or network in this check.
+version=$(docker run --rm --network none --read-only --cap-drop ALL \
+  --security-opt no-new-privileges --tmpfs /home/runner/_diag:uid=1001,gid=1001 \
+  --tmpfs /tmp --entrypoint /home/runner/bin/Runner.Listener "$image" --version)
+test "$version" = 2.339.1
 docker run --rm --network none --read-only --cap-drop ALL \
   --security-opt no-new-privileges --entrypoint bash "$image" -euc '
     test "$(id -u)" = 1001
