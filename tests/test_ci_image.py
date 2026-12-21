@@ -8,179 +8,415 @@ import yaml
 
 from tools.ci import image_dispatch as lane
 
-
-SHA, CHILD = 'a'*40, 'c'*40
-LABEL = 'wqs-image-' + 'f'*32
-APPROVAL = hashlib.sha256(b'workflow').hexdigest()
-STATUS = dict(schema=1, state='ready', runner_id=42, label=LABEL,
-              observed_at=1000, dispatch_before=1100, retired_runner_ids=[])
-REPO = {'id': 1414855741}
-BOT = dict(id=41898282, login='github-actions[bot]')
+SHA, CHILD = "a" * 40, "c" * 40
+LABEL = "wqs-image-" + "f" * 32
+APPROVAL = hashlib.sha256(b"workflow").hexdigest()
+STATUS = {
+    "schema": 1,
+    "state": "ready",
+    "runner_id": 42,
+    "label": LABEL,
+    "observed_at": 1000,
+    "dispatch_before": 1100,
+    "retired_runner_ids": [],
+}
+REPO = {"id": 1414855741}
+BOT = {"id": 41898282, "login": "github-actions[bot]"}
 
 
 def fixture(monkeypatch):
-    monkeypatch.setenv('WQS_DOCKER_PARENT_SHA256', APPROVAL)
-    monkeypatch.setenv('WQS_DOCKER_DISPATCH_SHA', CHILD)
-    monkeypatch.setenv('WQS_LOCAL_CI_ENABLED', 'true')
-    monkeypatch.setenv('WQS_DOCKER_CI_ENABLED', 'true')
-    monkeypatch.setenv('WQS_DOCKER_CI_STATUS', json.dumps(STATUS))
-    monkeypatch.setattr(lane.time, 'time', lambda: 1000)
+    monkeypatch.setenv("WQS_DOCKER_PARENT_SHA256", APPROVAL)
+    monkeypatch.setenv("WQS_DOCKER_DISPATCH_SHA", CHILD)
+    monkeypatch.setenv("WQS_LOCAL_CI_ENABLED", "true")
+    monkeypatch.setenv("WQS_DOCKER_CI_ENABLED", "true")
+    monkeypatch.setenv("WQS_DOCKER_CI_STATUS", json.dumps(STATUS))
+    monkeypatch.setattr(lane.time, "time", lambda: 1000)
     identity = lane.Attempt(1, 2, SHA, 42, LABEL, CHILD)
-    parent = dict(id=1, event='pull_request', repository=REPO, head_repository=REPO,
-                  head_sha='b'*40, workflow_id=111, run_attempt=2, status='in_progress',
-                  path=lane.WORKFLOW, actor=dict(id=2, login='Karl'), triggering_actor=dict(id=3, login='Karl'),
-                  run_started_at='2026-12-21T01:00:00Z',
-                  pull_requests=[dict(number=3, head=dict(repo=REPO, sha='b'*40))])
-    child = dict(parent, id=5, event='workflow_dispatch', actor=BOT, triggering_actor=BOT,
-                 head_sha=CHILD, head_branch=lane.BRANCH, run_attempt=1, display_title=identity.title())
-    controller = dict(id=8, name=lane.CONTROLLER, status='in_progress', runner_id=200,
-                      runner_group_name='GitHub Actions', labels=['ubuntu-24.04'], run_id=1, run_attempt=2)
-    data = {
-        '/actions/runs/1':parent, '/actions/runs/5':child,
-        '/actions/runs/1/attempts/2/jobs':dict(total_count=1, jobs=[controller]),
-        '/git/commits/'+SHA:dict(parents=[dict(sha='d'*40),dict(sha='b'*40)],tree=dict(sha='e'*40)),
-        '/git/ref/pull/3/merge':dict(object=dict(sha=SHA)),
-        '/actions/workflows/ci.yml/runs':dict(total_count=1, workflow_runs=[child]),
+    parent = {
+        "id": 1,
+        "event": "pull_request",
+        "repository": REPO,
+        "head_repository": REPO,
+        "head_sha": "b" * 40,
+        "workflow_id": 111,
+        "run_attempt": 2,
+        "status": "in_progress",
+        "path": lane.WORKFLOW,
+        "actor": {"id": 2, "login": "Karl"},
+        "triggering_actor": {"id": 3, "login": "Karl"},
+        "run_started_at": "2026-12-21T01:00:00Z",
+        "pull_requests": [{"number": 3, "head": {"repo": REPO, "sha": "b" * 40}}],
     }
-    for sha in [SHA, 'b'*40]:
-        data['/contents/'+lane.WORKFLOW+'?ref='+sha] = dict(type='file', encoding='base64',
-            content=base64.b64encode(b'workflow').decode(), path=lane.WORKFLOW)
+    child = dict(
+        parent,
+        id=5,
+        event="workflow_dispatch",
+        actor=BOT,
+        triggering_actor=BOT,
+        head_sha=CHILD,
+        head_branch=lane.BRANCH,
+        run_attempt=1,
+        display_title=identity.title(),
+    )
+    controller = {
+        "steps": [
+            {
+                "name": "Publish image dispatch identity",
+                "status": "completed",
+                "conclusion": "success",
+            }
+        ],
+        "id": 8,
+        "name": lane.CONTROLLER,
+        "status": "in_progress",
+        "runner_id": 200,
+        "runner_group_name": "GitHub Actions",
+        "labels": ["ubuntu-24.04"],
+        "run_id": 1,
+        "run_attempt": 2,
+    }
+    data = {
+        "/actions/runs/1": parent,
+        "/actions/runs/5": child,
+        "/actions/runs/1/attempts/2/jobs": {"total_count": 1, "jobs": [controller]},
+        "/git/commits/" + SHA: {
+            "parents": [{"sha": "d" * 40}, {"sha": "b" * 40}],
+            "tree": {"sha": "e" * 40},
+        },
+        "/git/ref/pull/3/merge": {"object": {"sha": SHA}},
+        "/actions/workflows/ci.yml/runs": {"total_count": 1, "workflow_runs": [child]},
+    }
+    for sha in [SHA, "b" * 40]:
+        data["/contents/" + lane.WORKFLOW + "?ref=" + sha] = {
+            "type": "file",
+            "encoding": "base64",
+            "content": base64.b64encode(b"workflow").decode(),
+            "path": lane.WORKFLOW,
+        }
+    data["/actions/runs/1/artifacts"] = {
+        "total_count": 1,
+        "artifacts": [{"id": 55, "name": "image-submitted-1-2", "proof": identity.marker(5)}],
+    }
+    from tools.ci import image_artifacts
+
+    def marker_download(api, item, run, sha, expected, path):
+        (path / "image-submitted.json").write_text(json.dumps(item["proof"]))
+
+    monkeypatch.setattr(image_artifacts, "download", marker_download)
     return identity, data
 
 
 def fake(data):
     def api(method, path, body=None):
-        assert method == 'GET'
-        return data[path if path.startswith('/contents/') else path.split('?')[0]]
+        assert method == "GET"
+        return data[path if path.startswith("/contents/") else path.split("?")[0]]
+
     return api
 
 
 def test_valid_child(monkeypatch):
     attempt, data = fixture(monkeypatch)
-    assert lane.authorize(fake(data), attempt, 5)['head_sha'] == 'b'*40
+    assert lane.authorize(fake(data), attempt, 5)["head_sha"] == "b" * 40
 
 
-@pytest.mark.parametrize('change', [
-    'fork','manual','replay','other_bot','stale','duplicate','controller','inactive',
-    'unapproved','malformed','tampered_checkout','tampered_head','unavailable','changed_merge','slot'])
-def test_forged_child(monkeypatch,change):
+@pytest.mark.parametrize(
+    "change",
+    [
+        "fork",
+        "manual",
+        "replay",
+        "other_bot",
+        "stale",
+        "duplicate",
+        "controller",
+        "inactive",
+        "wrong_marker",
+        "other_generation",
+        "collision",
+        "unapproved",
+        "malformed",
+        "tampered_checkout",
+        "tampered_head",
+        "unavailable",
+        "changed_merge",
+        "slot",
+    ],
+)
+def test_forged_child(monkeypatch, change):
     attempt, data = fixture(monkeypatch)
-    parent,child = data['/actions/runs/1'],data['/actions/runs/5']
-    if change=='fork': parent['head_repository']={'id':3}
-    if change=='manual': child['actor']=parent['actor']
-    if change=='replay': child['run_attempt']=2
-    if change=='other_bot': child['triggering_actor']=parent['actor']
-    if change=='stale': child['head_sha']=SHA
-    if change=='duplicate': data['/actions/workflows/ci.yml/runs'].update(total_count=2,workflow_runs=[child,dict(child,id=8)])
-    if change=='controller': data['/actions/runs/1/attempts/2/jobs']['jobs'][0]['runner_group_name']='other'
-    if change=='inactive': parent['status']='completed'
-    if change=='unapproved': monkeypatch.delenv('WQS_DOCKER_PARENT_SHA256')
-    if change=='malformed': monkeypatch.setenv('WQS_DOCKER_PARENT_SHA256',APPROVAL.upper())
-    if change.startswith('tampered') or change=='unavailable':
-        path='/contents/'+lane.WORKFLOW+'?ref='+('b'*40 if change=='tampered_head' else SHA)
-        data[path] = {} if change=='unavailable' else dict(data[path],content=base64.b64encode(b'workflow\n').decode())
-    if change=='changed_merge':
-        data['/git/ref/pull/3/merge']['object']['sha']='f'*40
-        data['/git/commits/'+'f'*40]=dict(data['/git/commits/'+SHA],tree=dict(sha='f'*40))
-    if change=='slot': monkeypatch.setenv('WQS_DOCKER_CI_STATUS',json.dumps(dict(STATUS,runner_id=1)))
+    parent, child = data["/actions/runs/1"], data["/actions/runs/5"]
+    if change == "wrong_marker":
+        data["/actions/runs/1/artifacts"]["artifacts"][0]["proof"]["child"] = 999
+    if change == "collision":
+        data["/actions/runs/1/attempts/2/jobs"]["jobs"][0]["steps"][0]["conclusion"] = "failure"
+    if change == "other_generation":
+        sibling = dict(
+            child,
+            id=99,
+            display_title=attempt.title().replace("-42", "-111").replace(SHA, "e" * 40),
+        )
+        data["/actions/workflows/ci.yml/runs"].update(total_count=2, workflow_runs=[child, sibling])
+    if change == "fork":
+        parent["head_repository"] = {"id": 3}
+    if change == "manual":
+        child["actor"] = parent["actor"]
+    if change == "replay":
+        child["run_attempt"] = 2
+    if change == "other_bot":
+        child["triggering_actor"] = parent["actor"]
+    if change == "stale":
+        child["head_sha"] = SHA
+    if change == "duplicate":
+        data["/actions/workflows/ci.yml/runs"].update(total_count=2, workflow_runs=[child, dict(child, id=8)])
+    if change == "controller":
+        data["/actions/runs/1/attempts/2/jobs"]["jobs"][0]["runner_group_name"] = "other"
+    if change == "inactive":
+        parent["status"] = "completed"
+    if change == "unapproved":
+        monkeypatch.delenv("WQS_DOCKER_PARENT_SHA256")
+    if change == "malformed":
+        monkeypatch.setenv("WQS_DOCKER_PARENT_SHA256", APPROVAL.upper())
+    if change.startswith("tampered") or change == "unavailable":
+        path = "/contents/" + lane.WORKFLOW + "?ref=" + ("b" * 40 if change == "tampered_head" else SHA)
+        data[path] = (
+            {} if change == "unavailable" else dict(data[path], content=base64.b64encode(b"workflow\n").decode())
+        )
+    if change == "changed_merge":
+        data["/git/ref/pull/3/merge"]["object"]["sha"] = "f" * 40
+        data["/git/commits/" + "f" * 40] = dict(data["/git/commits/" + SHA], tree={"sha": "f" * 40})
+    if change == "slot":
+        monkeypatch.setenv("WQS_DOCKER_CI_STATUS", json.dumps(dict(STATUS, runner_id=1)))
     with pytest.raises(ValueError):
-        lane.authorize(fake(data),attempt,5)
+        lane.authorize(fake(data), attempt, 5)
 
 
 def test_child_workflow():
-    workflow = yaml.safe_load(Path('.github/workflows/ci.yml').read_text())
-    assert set(workflow.get('on',workflow.get(True)))=={'workflow_dispatch'}
-    assert workflow['jobs']['validate']['runs-on']=='ubuntu-24.04'
-    assert set(workflow['jobs'])=={'validate','image'}
-    job=workflow['jobs']['image']
-    assert job['needs']=='validate' and job['runs-on']['group']=='wqs-image-ci'
-    assert job['permissions']=={'contents':'read'}
-    assert all(step['with']['persist-credentials'] is False for step in job['steps'] if 'checkout@' in step.get('uses',''))
+    workflow = yaml.safe_load(Path(".github/workflows/ci.yml").read_text())
+    assert set(workflow.get("on", workflow.get(True))) == {"workflow_dispatch"}
+    assert workflow["jobs"]["validate"]["runs-on"] == "ubuntu-24.04"
+    assert set(workflow["jobs"]) == {"validate", "image"}
+    job = workflow["jobs"]["image"]
+    assert job["needs"] == "validate" and job["runs-on"]["group"] == "wqs-image-ci"
+    assert job["permissions"] == {"contents": "read"}
+    assert all(
+        step["with"]["persist-credentials"] is False
+        for step in job["steps"]
+        if "checkout@" in step.get("uses", "")
+    )
 
 
-@pytest.mark.parametrize('age,cutoff,accepted', [
-    (-16,20,False),(-15,20,True),(120,1,True),(121,1,False),(30,0,False),(30,-1,False)])
-def test_slot_age_and_dispatch_cutoff(monkeypatch,age,cutoff,accepted):
-    attempt,_=fixture(monkeypatch)
-    monkeypatch.setenv('WQS_DOCKER_CI_STATUS',json.dumps(dict(
-        STATUS,observed_at=1000-age,dispatch_before=1000+cutoff)))
+@pytest.mark.parametrize(
+    "age,cutoff,accepted",
+    [
+        (-16, 20, False),
+        (-15, 20, True),
+        (120, 1, True),
+        (121, 1, False),
+        (30, 0, False),
+        (30, -1, False),
+    ],
+)
+def test_slot_age_and_dispatch_cutoff(monkeypatch, age, cutoff, accepted):
+    attempt, _ = fixture(monkeypatch)
+    monkeypatch.setenv(
+        "WQS_DOCKER_CI_STATUS",
+        json.dumps(dict(STATUS, observed_at=1000 - age, dispatch_before=1000 + cutoff)),
+    )
     if accepted:
-        assert attempt.check_slot()['runner_id']==42
+        assert attempt.check_slot()["runner_id"] == 42
     else:
-        with pytest.raises(ValueError): attempt.check_slot()
+        with pytest.raises(ValueError):
+            attempt.check_slot()
 
 
-def test_age_advances_before_only_post(tmp_path,monkeypatch):
+def test_age_advances_before_only_post(tmp_path, monkeypatch):
     from tools.ci import image_controller as control
-    attempt,_=fixture(monkeypatch)
+
+    attempt, _ = fixture(monkeypatch)
     attempt.check_slot()
-    monkeypatch.setattr(lane.time,'time',lambda:1100)
-    assert control.submit(fake({}),attempt,{},tmp_path/'intent') is None
+    monkeypatch.setattr(lane.time, "time", lambda: 1100)
+    assert control.submit(fake({}), attempt, {}, tmp_path / "intent") is None
 
 
 def test_missing_or_duplicate_job_inventory(monkeypatch):
-    attempt,data=fixture(monkeypatch)
-    data['/actions/runs/1/attempts/2/jobs']['total_count']=2
-    with pytest.raises(ValueError): lane.authorize(fake(data),attempt,5)
+    attempt, data = fixture(monkeypatch)
+    data["/actions/runs/1/attempts/2/jobs"]["total_count"] = 2
+    with pytest.raises(ValueError):
+        lane.authorize(fake(data), attempt, 5)
 
 
 def test_assignment_expiry_races(monkeypatch):
     from tools.ci import image_controller as control
-    attempt,data=fixture(monkeypatch)
-    child=data['/actions/runs/5']
-    check=dict(data['/actions/runs/1/attempts/2/jobs']['jobs'][0],
-               run_id=5,run_attempt=1,status='completed',name=lane.VALIDATOR,conclusion='success')
-    image=dict(check,id=100,name=lane.IMAGE,runner_id=0,runner_name='',steps=[],conclusion='cancelled')
-    data['/actions/runs/5/attempts/1/jobs']=dict(total_count=2,jobs=[check,image])
-    monkeypatch.setattr(lane.time,'monotonic',lambda:125)
+
+    attempt, data = fixture(monkeypatch)
+    child = data["/actions/runs/5"]
+    check = dict(
+        data["/actions/runs/1/attempts/2/jobs"]["jobs"][0],
+        run_id=5,
+        run_attempt=1,
+        status="completed",
+        name=lane.VALIDATOR,
+        conclusion="success",
+    )
+    image = dict(
+        check,
+        id=100,
+        name=lane.IMAGE,
+        runner_id=0,
+        runner_name="",
+        steps=[],
+        conclusion="cancelled",
+    )
+    data["/actions/runs/5/attempts/1/jobs"] = {"total_count": 2, "jobs": [check, image]}
+    monkeypatch.setattr(lane.time, "monotonic", lambda: 125)
+
     def expire(accepted=True):
-        monkeypatch.setattr(control,'cancel',lambda *a:(dict(child,status='completed',conclusion='cancelled'),accepted))
-        return control.monitor(fake(data),attempt,data['/actions/runs/1'],5,0)
-    assert expire()=='unassigned expiry'
-    image.update(runner_id=None,runner_name=None)
-    assert expire()=='unassigned expiry'
-    image.pop('runner_id')
-    with pytest.raises(ValueError): expire()
-    image['runner_id']=None
-    with pytest.raises(ValueError): expire(False)
-    image['steps']=[dict(name='checkout')]
-    with pytest.raises(ValueError): expire()
-    child.update(status='completed',conclusion='cancelled')
-    with pytest.raises(ValueError): expire()
-    image.update(runner_id=42,runner_name=LABEL,runner_group_name='wqs-image-ci',labels=[LABEL],conclusion='failure')
-    assert expire()[1]['conclusion']=='failure'
-    child['conclusion']=image['conclusion']='success'
-    assert expire()[1]['conclusion']=='success'
+        monkeypatch.setattr(
+            control,
+            "cancel",
+            lambda *a: (
+                dict(child, status="completed", conclusion="cancelled"),
+                accepted,
+            ),
+        )
+        return control.monitor(fake(data), attempt, data["/actions/runs/1"], 5, 0)
+
+    assert expire() == "unassigned expiry"
+    image.update(runner_id=None, runner_name=None)
+    assert expire() == "unassigned expiry"
+    image.pop("runner_id")
+    with pytest.raises(ValueError):
+        expire()
+    image["runner_id"] = None
+    with pytest.raises(ValueError):
+        expire(False)
+    image["steps"] = [{"name": "checkout"}]
+    with pytest.raises(ValueError):
+        expire()
+    child.update(status="completed", conclusion="cancelled")
+    with pytest.raises(ValueError):
+        expire()
+    image.update(
+        runner_id=42,
+        runner_name=LABEL,
+        runner_group_name="wqs-image-ci",
+        labels=[LABEL],
+        conclusion="failure",
+    )
+    assert expire()[1]["conclusion"] == "failure"
+    child["conclusion"] = image["conclusion"] = "success"
+    assert expire()[1]["conclusion"] == "success"
 
 
-@pytest.mark.parametrize('member',['../api.tar','/api.tar','x/api.tar','link','duplicate'])
-def test_untrusted_archive_members(tmp_path,member):
+@pytest.mark.parametrize("member", ["../api.tar", "/api.tar", "x/api.tar", "link", "duplicate"])
+def test_untrusted_archive_members(tmp_path, member):
     import io
     import zipfile
+
     from tools.ci.image_artifacts import unpack
-    raw=io.BytesIO()
-    with zipfile.ZipFile(raw,'w') as archive:
-        info=zipfile.ZipInfo('api.tar' if member in ('link','duplicate') else member)
-        if member=='link': info.external_attr=0o120777<<16
-        archive.writestr(info,b'payload')
-        if member=='duplicate':
-            with pytest.warns(UserWarning): archive.writestr('api.tar',b'x')
-    with pytest.raises(ValueError): unpack(raw,{'api.tar'},tmp_path)
+
+    raw = io.BytesIO()
+    with zipfile.ZipFile(raw, "w") as archive:
+        info = zipfile.ZipInfo("api.tar" if member in ("link", "duplicate") else member)
+        if member == "link":
+            info.external_attr = 0o120777 << 16
+        archive.writestr(info, b"payload")
+        if member == "duplicate":
+            with pytest.warns(UserWarning):
+                archive.writestr("api.tar", b"x")
+    with pytest.raises(ValueError):
+        unpack(raw, {"api.tar"}, tmp_path)
 
 
 def test_tested_identity_and_native_proof(tmp_path):
     import xml.etree.ElementTree as ET
+
     import test_cd_release as release
     import test_physics_ci_contract as physics
-    from tools.ci.image_artifacts import proof,verify_junit
-    root=release.bundle(tmp_path,cuda=True)
-    xml=tmp_path/'proof.xml'
+
+    from tools.ci.image_artifacts import proof, verify_junit
+
+    root = release.bundle(tmp_path, cuda=True)
+    xml = tmp_path / "proof.xml"
     ET.ElementTree(physics.receipt()).write(xml)
-    verify_junit(xml,physics.IMAGE_ID)
-    tested=proof(root,xml,SHA,True,dict(child=5))
-    record=root/'worker.json'
-    record.write_text(json.dumps(dict(json.loads(record.read_text()),image_id=physics.IMAGE_ID)))
-    assert proof(root,xml,SHA,True,dict(child=5))!=tested
-    assert proof(root,xml,SHA,True,dict(child=6))['producer']!=tested['producer']
-    (root/'api.tar').write_bytes(b'rebuilt')
-    with pytest.raises(ValueError): proof(root,xml,SHA,True,dict(child=5))
+    verify_junit(xml, physics.IMAGE_ID)
+    tested = proof(root, xml, SHA, True, {"child": 5})
+    record = root / "worker.json"
+    record.write_text(json.dumps(dict(json.loads(record.read_text()), image_id=physics.IMAGE_ID)))
+    assert proof(root, xml, SHA, True, {"child": 5}) != tested
+    assert proof(root, xml, SHA, True, {"child": 6})["producer"] != tested["producer"]
+    (root / "api.tar").write_bytes(b"rebuilt")
+    with pytest.raises(ValueError):
+        proof(root, xml, SHA, True, {"child": 5})
+
+
+@pytest.mark.parametrize("invalid", ["age", "cutoff", "approval", "digest", "unknown", "busy", "offline"])
+def test_no_post_for_ineligible_evidence(tmp_path, monkeypatch, invalid):
+    from tools.ci import image_controller as control
+
+    _, data = fixture(monkeypatch)
+    monkeypatch.setenv("GITHUB_RUN_ID", "1")
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "2")
+    monkeypatch.setenv("GITHUB_SHA", SHA)
+    monkeypatch.setenv("PIN", CHILD)
+    monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "output"))
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path / "summary"))
+    status = STATUS.copy()
+    if invalid == "age":
+        status["observed_at"] = 879
+    if invalid == "cutoff":
+        status["dispatch_before"] = 1000
+    if invalid == "approval":
+        monkeypatch.delenv("WQS_DOCKER_PARENT_SHA256")
+    if invalid == "digest":
+        data["/contents/" + lane.WORKFLOW + "?ref=" + SHA]["content"] = "eA=="
+    if invalid in ("unknown", "busy", "offline"):
+        status.update(state=invalid, runner_id=None, label=None, dispatch_before=None)
+    monkeypatch.setenv("WQS_DOCKER_CI_STATUS", json.dumps(status))
+    control.route(fake(data), tmp_path / "intent")
+    assert "lane=hosted" in (tmp_path / "output").read_text()
+    assert not (tmp_path / "intent").exists()
+
+
+@pytest.mark.parametrize("wrong", ["digest", "run", "head", "expired", ""])
+def test_artifact_by_id_and_digest(tmp_path, monkeypatch, wrong):
+    import io
+    import zipfile
+
+    from tools.ci import image_artifacts as artifacts
+
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as bundle:
+        bundle.writestr("receipt", b"original")
+    raw = buffer.getvalue()
+    item = {
+        "id": 51,
+        "workflow_run": {"id": 5, "head_sha": CHILD},
+        "expired": False,
+        "digest": "sha256:" + hashlib.sha256(raw).hexdigest(),
+        "size_in_bytes": len(raw),
+    }
+    if wrong == "digest":
+        item["digest"] = "sha256:" + "a" * 64
+    if wrong == "run":
+        item["workflow_run"]["id"] = 6
+    if wrong == "head":
+        item["workflow_run"]["head_sha"] = SHA
+    if wrong == "expired":
+        item["expired"] = True
+
+    def download(request, timeout):
+        assert request.full_url.endswith("/actions/artifacts/51/zip")
+        assert "Authorization" not in request.headers
+        return io.BytesIO(raw)
+
+    api = lane.API(lane.REPO, "fixture")
+    api.version = "2026-03-10"
+    monkeypatch.setattr(artifacts.urllib.request, "urlopen", download)
+    if wrong:
+        with pytest.raises(ValueError):
+            artifacts.download(api, item, 5, CHILD, {"receipt"}, tmp_path)
+        assert not (tmp_path / "receipt").exists()
+    else:
+        artifacts.download(api, item, 5, CHILD, {"receipt"}, tmp_path)
+        assert (tmp_path / "receipt").read_bytes() == b"original"
