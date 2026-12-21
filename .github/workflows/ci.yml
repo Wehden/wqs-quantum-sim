@@ -74,6 +74,11 @@ jobs:
           persist-credentials: false
           ref: ${{ github.sha }}
           path: trusted
+      - name: Check the disposable guest before candidate checkout
+        timeout-minutes: 1
+        env:
+          EXPECTED_RUNNER: ${{ needs.validate.outputs.generation }}
+        run: python3 -I trusted/tools/ci/image_preflight.py
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false

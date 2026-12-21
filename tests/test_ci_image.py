@@ -420,3 +420,57 @@ def test_artifact_by_id_and_digest(tmp_path, monkeypatch, wrong):
     else:
         artifacts.download(api, item, 5, CHILD, {"receipt"}, tmp_path)
         assert (tmp_path / "receipt").read_bytes() == b"original"
+
+
+@pytest.mark.parametrize("observed", [119, 120, 125])
+@pytest.mark.parametrize("outcome", ["success", "failure", "cancelled", "lost_assignment"])
+def test_first_live_assignment_deadline(monkeypatch, observed, outcome):
+    from tools.ci import image_controller as control
+
+    attempt, data = fixture(monkeypatch)
+    child = data["/actions/runs/5"]
+    check = dict(
+        data["/actions/runs/1/attempts/2/jobs"]["jobs"][0],
+        run_id=5,
+        run_attempt=1,
+        status="completed",
+        name=lane.VALIDATOR,
+        conclusion="success",
+    )
+    image = dict(
+        check,
+        id=100,
+        name=lane.IMAGE,
+        runner_id=42,
+        runner_name=LABEL,
+        runner_group_name="wqs-image-ci",
+        labels=[LABEL],
+        status="in_progress",
+        conclusion=None,
+        steps=[],
+    )
+    data["/actions/runs/5/attempts/1/jobs"] = {"total_count": 2, "jobs": [check, image]}
+    actions = []
+
+    def complete(action):
+        actions.append(action)
+        if outcome == "lost_assignment":
+            image.update(runner_id=None, runner_name=None)
+        result = "cancelled" if outcome == "lost_assignment" else outcome
+        child.update(status="completed", conclusion=result)
+        image.update(status="completed", conclusion=result)
+        return child, True
+
+    monkeypatch.setattr(lane.time, "monotonic", lambda: observed)
+    monkeypatch.setattr(lane.time, "sleep", lambda delay: complete("wait"))
+    monkeypatch.setattr(control, "cancel", lambda *args: complete("cancel"))
+    monkeypatch.setattr(control, "note", lambda text: None)
+    args = fake(data), attempt, data["/actions/runs/1"], 5, 0
+    if outcome == "lost_assignment":
+        with pytest.raises(ValueError, match="Cannot prove unassigned"):
+            control.monitor(*args)
+    else:
+        run, final = control.monitor(*args)
+        assert run["conclusion"] == final["conclusion"] == outcome
+        assert final["runner_id"] == 42
+    assert actions == ["wait" if observed < 120 else "cancel"]
