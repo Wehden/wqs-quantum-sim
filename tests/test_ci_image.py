@@ -195,7 +195,7 @@ def test_parent_pins_all_write_and_transfer_code():
     jobs = workflow["jobs"]
     pins = {
         "attempt": "b1e3e7fa184de2630a5fc0e4d122dcc54773f39a",
-        "image-attempt": "9a4eea953552dd8a0487a912b94e0fd1a5c2d08f",
+        "image-attempt": "e949766fb0d6a654938087cfa2038b25282c81d8",
     }
     assert {name for name, job in jobs.items() if job.get("permissions", {}).get("actions") == "write"} == set(
         pins
@@ -521,3 +521,57 @@ def test_parent_retains_verified_bytes_only(tmp_path, monkeypatch, event, cuda):
     (source / "api.tar").write_bytes(b"different")
     with pytest.raises(ValueError, match="Parent bytes changed"):
         artifacts.verify_parent(api, attempt)
+
+
+@pytest.mark.parametrize("observed", [119, 120, 125])
+@pytest.mark.parametrize("outcome", ["success", "failure", "cancelled", "lost_assignment"])
+def test_first_live_assignment_deadline(monkeypatch, observed, outcome):
+    from tools.ci import image_controller as control
+
+    attempt, data = fixture(monkeypatch)
+    child = data["/actions/runs/5"]
+    check = dict(
+        data["/actions/runs/1/attempts/2/jobs"]["jobs"][0],
+        run_id=5,
+        run_attempt=1,
+        status="completed",
+        name=lane.VALIDATOR,
+        conclusion="success",
+    )
+    image = dict(
+        check,
+        id=100,
+        name=lane.IMAGE,
+        runner_id=42,
+        runner_name=LABEL,
+        runner_group_name="wqs-image-ci",
+        labels=[LABEL],
+        status="in_progress",
+        conclusion=None,
+        steps=[],
+    )
+    data["/actions/runs/5/attempts/1/jobs"] = {"total_count": 2, "jobs": [check, image]}
+    actions = []
+
+    def complete(action):
+        actions.append(action)
+        if outcome == "lost_assignment":
+            image.update(runner_id=None, runner_name=None)
+        result = "cancelled" if outcome == "lost_assignment" else outcome
+        child.update(status="completed", conclusion=result)
+        image.update(status="completed", conclusion=result)
+        return child, True
+
+    monkeypatch.setattr(lane.time, "monotonic", lambda: observed)
+    monkeypatch.setattr(lane.time, "sleep", lambda delay: complete("wait"))
+    monkeypatch.setattr(control, "cancel", lambda *args: complete("cancel"))
+    monkeypatch.setattr(control, "note", lambda text: None)
+    args = fake(data), attempt, data["/actions/runs/1"], 5, 0
+    if outcome == "lost_assignment":
+        with pytest.raises(ValueError, match="Cannot prove unassigned"):
+            control.monitor(*args)
+    else:
+        run, final = control.monitor(*args)
+        assert run["conclusion"] == final["conclusion"] == outcome
+        assert final["runner_id"] == 42
+    assert actions == ["wait" if observed < 120 else "cancel"]

@@ -186,7 +186,7 @@ jobs:
       contents: read
       actions: write
     env:
-      PIN: 9a4eea953552dd8a0487a912b94e0fd1a5c2d08f
+      PIN: e949766fb0d6a654938087cfa2038b25282c81d8
     outputs:
       lane: ${{ steps.monitor.outputs.lane || steps.assign.outputs.lane }}
       reason: ${{ steps.monitor.outputs.reason || steps.assign.outputs.reason }}
@@ -198,7 +198,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 9a4eea953552dd8a0487a912b94e0fd1a5c2d08f
+          ref: e949766fb0d6a654938087cfa2038b25282c81d8
           persist-credentials: false
       - id: assign
         env:
@@ -242,7 +242,7 @@ jobs:
       contents: read
       actions: read
     env:
-      PIN: 9a4eea953552dd8a0487a912b94e0fd1a5c2d08f
+      PIN: e949766fb0d6a654938087cfa2038b25282c81d8
       WQS_DOCKER_DISPATCH_SHA: ${{ vars.WQS_DOCKER_DISPATCH_SHA }}
       SLOT: ${{ needs.image-attempt.outputs.runner }}
       GENERATION: ${{ needs.image-attempt.outputs.generation }}
@@ -253,7 +253,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 9a4eea953552dd8a0487a912b94e0fd1a5c2d08f
+          ref: e949766fb0d6a654938087cfa2038b25282c81d8
           persist-credentials: false
       - id: fetch
         env:
@@ -394,7 +394,7 @@ jobs:
               detail += f"Local build skipped ({reason}). GitHub-hosted build {e['IMAGE_RESULT']}. Transfer skipped."
               images = os.environ['IMAGE_RESULT'] == 'success' and e['TRANSFER']=='skipped' and not e['VERIFIED']
           else:
-              detail += f"Assignment {e['CONTROL']}. Cleanup {e['CLEANUP'] or 'unconfirmed'}. No hosted retry."
+              detail += f"Image controller {e['CONTROL']}. See WQS image assignment for the child, runner and retirement evidence. No hosted retry."
               images = False
           print(detail)
           with open(e['GITHUB_STEP_SUMMARY'], 'a') as out:

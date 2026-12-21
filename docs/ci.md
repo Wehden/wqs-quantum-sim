@@ -46,7 +46,7 @@ runner assignment. On expiry it cancels the child and verifies terminal state be
 using hosted CI. An assignment racing cancellation fails without retry. Once a runner
 accepts the job, test, checkout, artifact, cancellation and execution-timeout failures
 remain failures; hosted success cannot conceal them. Local JUnit artifacts live on
-the linked child run. Release checks remain on the parent hosted run.
+the linked child run. The parent reports image checks independently.
 
 The child rechecks the local-enable flag and validates its active same-repository
 parent, attempt, workflow and immutable checkout SHA. It requires GitHub Actions bot
@@ -137,16 +137,41 @@ production deployment runner is unchanged.
 
 ## Packaged release checks
 
-A separate required GitHub-hosted job runs `bash tools/ci/check-release.sh`.
+Image checks prefer one dedicated disposable Linux guest on Standpunkt. This
+capacity is separate from the ordinary test pods. Neither pool can use a
+deployment daemon or host Docker socket. The guest runs Docker and the test
+process together so the native callback can use guest loopback.
+
+The hosted controller requires both local switches, an eligible event and a
+fresh `WQS_DOCKER_CI_STATUS` with an idle generation before its cutoff.
+A protected workflow branch and the independently approved dispatch commit
+and parent workflow digest bind the request to a reviewed controller. A
+workflow change needs a new byte-for-byte parent approval. Fork and
+Dependabot PRs, non-main manual runs and explicit hosted runs stay hosted.
+Disable only `WQS_DOCKER_CI_ENABLED` to send new image checks to GitHub.
+
+Before assignment, absent or stale capacity routes hosted. After dispatch, a
+positive busy receipt or confirmed cancellation of a never-assigned job
+after 120 seconds permits hosted fallback. An ambiguous assignment, a failed
+build or a missing cleanup receipt blocks success and cannot start another
+build. The child must verify its exact parent dispatch, runner identity and
+clean guest before executing the candidate. The hosted controller checks
+retirement against the original runner ID. See **CI result and path** for
+the selected lane, skipped work and job identities.
+
+Both paths run `bash tools/ci/check-release.sh`.
 It builds the API, controller and worker targets, verifies non-root service imports,
 database initialization and installed SkyPilot configuration, then runs the isolated
 three-engine worker checks. Tests also validate actual SkyPilot SDK signatures;
 remote dispatch and failure recovery remain mocked in ordinary CI.
 
-Docker stays on the hosted runner. The final result fails if any image check fails.
-Successful main push runs retain the exact tested archives and checksum manifests
-for 14 days. Images are published only by the separately gated CD workflow; see
-[Releases and CD](releases.md). PR runs do not upload release bundles.
+Both paths also check the deployment runner image without deployment credentials.
+The hosted transfer job checks the local producer and downloaded archives,
+then reads the uploaded parent artifacts back and verifies their bytes.
+Physics JUnit and eligible main push release archives have 14-day retention.
+PR and manual local transfers use one-day CI-only archives. Designated CUDA
+PR staging keeps its three-day retention. A child cannot authorize release.
+Only the separately gated [CD workflow](releases.md) publishes images.
 
 For workflow dependency updates, dispatch CI with `hosted_tests: true` to exercise
 hosted Node/Python setup, the full suite and artifact upload. This explicit path

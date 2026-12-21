@@ -154,6 +154,7 @@ def test_four_slot_rollout_preserves_two_slot_compatibility():
     ({'IMAGE_JOB':''},False),
     ({'CLEANUP':'unused'},False),
     ({'CONTROL':'cancelled'},False),
+    ({'CONTROL':'failure','CLEANUP':'','IMAGE_LANE':'','TRANSFER':'skipped','VERIFIED':''},False),
     ({'ATTEMPT_OUTCOME':'failure'},False),
     ({'HOSTED_RESULT':'success'},False),
     ({'ATTEMPT_LANE':'hosted'},False),
@@ -177,3 +178,6 @@ def test_image_result_requires_single_execution_and_verified_retirement(tmp_path
     result=subprocess.run([sys.executable,'-c',script],env={**env,**changes},capture_output=True,text=True)
     assert (result.returncode==0)==passed,result.stderr
     assert 'Images and deployment runner' in report.read_text()
+    if changes.get('CONTROL') == 'failure':
+        assert 'WQS image assignment' in report.read_text()
+        assert 'Cleanup unconfirmed' not in report.read_text()

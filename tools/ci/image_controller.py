@@ -100,10 +100,13 @@ def monitor(api, attempt, parent, run_id, started):
         if run["status"] == "completed":
             break
         image = jobs(api, run_id).get(IMAGE, {})
+        observed = time.monotonic()
         if image.get("runner_id") and not assigned:
             require(image["runner_id"] == attempt.runner, "Wrong assignment")
             assigned = True
-            deadline = time.monotonic() + 45 * 60
+            # A late assignment still forbids fallback, but cannot extend the queue budget.
+            if observed < deadline:
+                deadline = observed + 45 * 60
             note(f"Image job {image['id']} assigned runner {attempt.runner}.")
         if time.monotonic() >= deadline:
             expired = not assigned
