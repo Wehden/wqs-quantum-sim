@@ -1,9 +1,45 @@
 #!/usr/bin/env bash
 set -euo pipefail
-image="wqs-deployer-check:${GITHUB_SHA:-local}-$$"
-trap 'docker image rm "$image" >/dev/null' EXIT
-docker build -f tools/cd/runner.Dockerfile -t "$image" .
+if (( $# == 0 )); then
+  # CI has no access to the private approved image. Only its disposable
+  # fixture gets a locally computed pin.
+  work=$(mktemp -d)
+  image="wqs-deployer-check:${GITHUB_SHA:-local}-$$"
+  cleanup() {
+    rm -rf "$work"
+    if [[ ${GITHUB_ACTIONS:-} == true ]]; then
+      docker image rm "$image" >/dev/null
+    fi
+  }
+  trap cleanup EXIT
+  build=(docker build -f tools/cd/runner.Dockerfile)
+  "${build[@]}" --target ci-plugin --output "type=local,dest=$work/plugin" .
+  tool="$work/plugin/usr/local/bin/age-plugin-yubikey"
+  pin=$(sha256sum "$tool" | cut -d ' ' -f 1)
+  build+=(--build-context "plugin-bytes=$work/plugin" --build-arg "PLUGIN_SHA256=$pin")
+  "${build[@]}" -t "$image" .
+  # A different binary with the same version must fail for the right reason.
+  chmod u+w "$tool"
+  printf x >>"$tool"
+  if "${build[@]}" --progress=plain --output=type=cacheonly . >"$work/rejected.log" 2>&1; then
+    echo 'Build accepted a modified backup plugin' >&2
+    exit 1
+  fi
+  grep -Eq '(^| )Backup plugin identity check failed$' "$work/rejected.log" || {
+    cat "$work/rejected.log" >&2
+    exit 1
+  }
+elif (( $# == 2 )) && [[ $2 =~ ^[0-9a-f]{64}$ ]]; then
+  # Operator-supplied image and independent pin. Never retire an operator image.
+  image=$1
+  pin=$2
+else
+  exit 2
+fi
 # No registration, cluster credential, Docker socket or network in this check.
+installed=$(docker run --rm --network none --read-only --cap-drop ALL \
+  --security-opt no-new-privileges --entrypoint sha256sum "$image" /usr/local/bin/age-plugin-yubikey)
+[[ ${installed%% *} == "$pin" ]] || { echo 'Installed plugin pin mismatch' >&2; exit 1; }
 version=$(docker run --rm --network none --read-only --cap-drop ALL \
   --security-opt no-new-privileges --tmpfs /home/runner/_diag:uid=1001,gid=1001 \
   --tmpfs /tmp --entrypoint /home/runner/bin/Runner.Listener "$image" --version)

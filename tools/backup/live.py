@@ -61,6 +61,12 @@ def persist_locator(state, set_id, receipt):
             os.unlink(temporary)
 
 
+def configured_encryption(config, recipients, budget):
+    age = config['age']
+    require(set(age) == {'path', 'sha256'}, 'pinned age configuration required')
+    return AgeEncryption(recipients, age['path'], age['sha256'], budget, config['plugin'])
+
+
 def configured_capture(config, set_id):
     import re
     require(isinstance(set_id, str) and re.fullmatch('[A-Za-z0-9][A-Za-z0-9._:-]{0,127}', set_id), 'invalid requested ID')
@@ -92,9 +98,7 @@ def configured_capture(config, set_id):
         snapshot = RemoteSnapshot(source, state, secret('registry_secret'), secret('delivery_secret'),
                                   Path(config['registry_access']).resolve(strict=True), context, config['retention_ref'], budget, lock,
                                   cd_enabled=config['cd_enabled'])
-        age = config['age']
-        require(set(age) == {'path', 'sha256'}, 'pinned age configuration required')
-        encryption = AgeEncryption(recipients, age['path'], age['sha256'], budget, config['plugin'])
+        encryption = configured_encryption(config, recipients, budget)
         storage = config['storage']
         require(set(storage) == {'endpoint', 'region', 'credential_file', 'bucket', 'prefix'}, 'complete storage configuration required')
         client = s3_client(storage['endpoint'], storage['region'], storage['credential_file'])
@@ -110,10 +114,20 @@ def configured_capture(config, set_id):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', required=True, type=Path)
+    parser.add_argument('--check-tools', action='store_true',
+                        help='Check the production runner tool pins without creating a backup')
     args = parser.parse_args()
     try:
-        result = configured_capture(json.loads(read_private(args.config.resolve(strict=True))), os.environ.get('WQS_BACKUP_SET_ID'))
+        config = json.loads(read_private(args.config.resolve(strict=True)))
+        if args.check_tools:
+            # WQS deployment runners must carry both tools, even before capture.
+            configured_encryption(config, [], Budget()).checked_tools(require_plugin=True)
+            print('backup-tools-verified')
+            return
+        result = configured_capture(config, os.environ.get('WQS_BACKUP_SET_ID'))
     except Exception as error:
+        if args.check_tools:
+            raise SystemExit('Backup tool verification failed') from None
         failure = 'timeout' if isinstance(error, TimeoutError) else 'unavailable'
         print(json.dumps({'evidence_type': 'creation_result', 'created': False, 'backup_id': None, 'failure': failure}))
         raise SystemExit(1)
