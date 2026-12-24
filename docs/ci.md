@@ -1,10 +1,15 @@
 # CI and local validation
 
-The workflow follows CFD Playground's routing pattern: trusted main pushes and
-same-repository pull requests prefer the four-slot local Linux AMD64 pool when fresh status reports an idle slot. Fork pull requests and manual dispatches from non-main branches use GitHub’s
-hosted Ubuntu lane. The four runners run on Standpunkt and carry the dedicated `wqs-ci-local` label.
-The workflow names both lanes, marks the unused lane skipped, and writes the
-selection and reason to its run summary.
+Trusted main pushes and same-repository pull requests prefer an idle ordinary
+runner on Standpunkt when the capacity report is fresh. Fork pull requests and
+manual dispatches from non-main branches use GitHub-hosted Ubuntu. **CI result
+and path** reports ordinary tests and image checks separately.
+
+On December 24, 2026, the ordinary pool had two Ready pods and two online
+GitHub registrations, `wqs-ci-0` and `wqs-ci-1`. The publisher reported capacity
+two. Both carry `wqs-ci-local`. The four-slot profile below remains a proposed
+expansion. The isolated Docker guest has its own group, status and switch.
+An idle ordinary runner tells you nothing about Docker availability.
 
 Both lanes execute `bash tools/ci/check.sh`: frozen dependency installation,
 dependency consistency, all three simulator engines (Clifft, Google qsim and Aer), Python API/controller tests,
@@ -85,7 +90,8 @@ its tests run directly inside the runner pod.
 
 ## Bounded capacity acceptance
 
-The hold fixture is manual-only and runs from trusted `main`. It has no pull-request
+Use this four-slot fixture only after four ordinary runners are online. Do
+not use it to test the single Docker guest. The hold fixture is manual-only and runs from trusted `main`. It has no pull-request
 or label trigger: a PR must not be able to change the guard that protects a local
 runner. Dispatch the reviewed main workflow with:
 
@@ -96,7 +102,7 @@ gh workflow run ci-capacity-acceptance.yml --repo Wehden/wqs-quantum-sim --ref m
 The four matrix jobs each hold a slot for five minutes, with a seven-minute execution
 timeout. Verify actual runner occupancy before testing capacity routing. For an
 assignment-race test, retain a genuinely observed idle snapshot briefly while the
-holds acquire both slots, then trigger ordinary CI and restore the publisher. Verify
+holds acquire all four slots, then trigger ordinary CI and restore the publisher. Verify
 the child remains unassigned, cancellation reaches terminal state, and the complete
 hosted test suite passes. Never fabricate the snapshot. The fixture does not change
 runner reservations or deployment configuration.
@@ -158,6 +164,12 @@ build. The child must verify its exact parent dispatch, runner identity and
 clean guest before executing the candidate. The hosted controller checks
 retirement against the original runner ID. See **CI result and path** for
 the selected lane, skipped work and job identities.
+
+For a PR comparison, record the parent run and attempt, the PR head, and the
+checkout's ordered merge parents and tree. A later main change can leave
+the PR head and workflow approval unchanged while changing the Docker build
+inputs. Recheck the actual checkout before comparing local and hosted JUnit
+results. A rerun of an older checkout only qualifies that earlier tree.
 
 Both paths run `bash tools/ci/check-release.sh`.
 It builds the API, controller and worker targets, verifies non-root service imports,
