@@ -1,6 +1,7 @@
 # SkyPilot Managed Jobs for WQS
 
-The legacy WQS dispatcher starts clusters with `sky.launch` and submits to idle
+Production submits work with `sky jobs launch`. The legacy WQS dispatcher
+starts clusters with `sky.launch` and submits to idle
 workers with `sky.exec`. These paths persist a cluster name and a cluster-local
 job ID. Managed Jobs give WQS a controller-level job ID and move allocation
 lifecycle ownership to SkyPilot. The held CUDA verifier uses the managed path. [Current dispatcher](../../qsim/controller.py) ·
@@ -36,8 +37,8 @@ The API replayed the same logical ID before and after completion. A pod
 label scoped to the test gave one live placement record, and the runtime
 image ID matched the submitted digest. SkyPilot measured 10.93 seconds
 for the job. API submission through result verification and cleanup
-took 82.95 seconds. The operator drove the CLI in this probe. Automatic
-dispatch and a comparable latency study remain TASK-043 and TASK-045 work.
+took 82.95 seconds. The operator drove the CLI in this probe. The production study
+below measures automatic dispatch separately.
 
 ## Requirements
 
@@ -60,8 +61,8 @@ task uses the existing execution profile and callback protocol.
 
 Run three concurrent `sky jobs launch` clients in the controller and keep
 queue observation independent. The controller has 1 GiB of memory and a
-local CLI help invocation peaked at 151 MiB RSS. This is a starting estimate
-for client memory, pending measurement during release. Each client takes
+local CLI help invocation peaked at 151 MiB RSS. The [release measurements](#production-evidence)
+cover the whole container during overlapping submissions. Each client takes
 the next queued submission as soon as its CLI call returns. SkyPilot owns
 job concurrency and placement. Exclude every in-flight submission from
 queue adoption until its call returns or the dispatcher restarts.
@@ -141,8 +142,7 @@ an interrupted reply. Its fixed numerical result comes from that managed
 job's retained logs. Successful acceptance requires the live image and GPU
 allocation record, the native terminal state, and observed retirement. The
 existing held-admission, backup, and CPU smoke workflow remains the entry
-point. Enabling managed dispatch for production traffic and running live
-acceptance remain TASK-045.
+point. TASK-045 covered production activation and live CPU acceptance.
 
 ## Task sequence
 
@@ -168,11 +168,54 @@ admission hold while it verifies placement, image, artifact and retirement
 for each owned ID. Before opening, it confirms the main revision again and
 rehearses the compatible dispatch-mode backout with all admissions sealed.
 The verified receipt preserves the backout result and per-case API timings.
-The live receipt and a matched timing comparison remain required evidence.
+The live receipt and matched timing comparison are recorded below.
+
+## Production evidence
+
+The lifecycle work from #106 reached main through [#114](https://github.com/Wehden/wqs-quantum-sim/pull/114).
+[#116](https://github.com/Wehden/wqs-quantum-sim/pull/116) and
+[#117](https://github.com/Wehden/wqs-quantum-sim/pull/117) implemented the
+dispatcher and observer. These protected releases verified the CPU matrix.
+
+| Revision | Production evidence |
+| --- | --- |
+| `1fc6df3` | [Cutover](https://github.com/Wehden/wqs-quantum-sim/actions/runs/50538350459) verified all 21 managed cases and recorded `dispatch_backout_verified: true`. |
+| `b1b9969` | [Concurrent submission](https://github.com/Wehden/wqs-quantum-sim/actions/runs/50699042778) verified all 21 managed cases with three CLI clients. |
+| `d616f42` | [Protected CD](https://github.com/Wehden/wqs-quantum-sim/actions/runs/51111837198) took the exact [CI bundle](https://github.com/Wehden/wqs-quantum-sim/actions/runs/51107034399) through backup tool preflight, encrypted backup and readback, managed CPU acceptance and admission reopening. |
+
+Each verified release requires exact worker identity, native success, owner and
+allocation checks, verified numerical results and retirement. The public
+receipt reports the revision, CI run and managed count. Detailed allocation
+records stay private. These releases establish no new CUDA qualification.
+
+The first two releases used the same 21 cases, matched by case name and
+request digest. All times below are seconds. The dispatch span covers the
+20 independent requests. The dependent Lindblad request waits for scqubits
+export and is included in all medians.
+
+| Measurement | Serial | Concurrent |
+| --- | ---: | ---: |
+| First to last independent dispatch intent | 259.29 | 170.07 |
+| Median creation to intent | 115.28 | 73.19 |
+| Median intent to callback | 69.90 | 83.03 |
+| Median native job duration | 10.64 | 10.43 |
+| Median creation to callback | 188.17 | 159.16 |
+
+Median callback latency fell even as the median interval
+after intent increased. The samples do not isolate queue time from provisioning.
+The concurrent controller's largest observed working set was 661.84 MiB across
+nine snapshots taken 25–37 seconds apart. The measurements include the whole
+container and can miss short peaks.
+
+The [cold and ready-worker API study](../physics-engines/gpu-discovery/results.md#cold-and-ready-worker-qsim-api-screen)
+measured different qsim circuits through artifact download. For the 24-qubit
+CPU case it found 55.60 s cold and 15.46 s ready. Those timings cannot measure
+a managed pool speedup. These managed releases used individual jobs and did
+not test a ready managed pool.
 
 ## Definition of done
 
 - [x] Implement submission and reconciliation using the configured SkyPilot Managed Jobs authority.
 - [x] Pass isolated tests for native failure, lost responses, restarts, cancellation and legacy rows.
-- [ ] Complete packaged-image and live release acceptance, including the owned allocation receipts.
-- [ ] Record measured latency and the cutover and backout evidence in the release ledger.
+- [x] Complete packaged-image and live release acceptance, including the owned allocation receipts.
+- [x] Record measured latency and the cutover and backout evidence in the release ledger.

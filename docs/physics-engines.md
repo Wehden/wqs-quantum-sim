@@ -6,7 +6,7 @@ Use Lindblad dynamics to follow states, dissipation and drives; scqubits to buil
 
 | Engine | Submit | Generic input format | Authenticated schema |
 | --- | --- | --- | --- |
-| QuTiP 5.3.1 Lindblad | `POST /api/jobs/lindblad` | `lindblad_model` | `GET /api/schemas/lindblad/1.json` |
+| QuTiP 5.4.0 Lindblad | `POST /api/jobs/lindblad` | `lindblad_model` | `GET /api/schemas/lindblad/1.json` |
 | scqubits 4.3.1 | `POST /api/jobs/scqubits` | `scqubits_model` | `GET /api/schemas/scqubits/1.json` |
 | Patched JoSIM v2.7 | `POST /api/jobs/josim` | `josim_netlist` | `GET /api/schemas/josim/1.json` |
 

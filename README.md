@@ -9,8 +9,8 @@ invitation authentication, and worker pool.
 
 | Engine | Input | Operation |
 | --- | --- | --- |
-| Clifft 0.13.0 | Stim with supported Clifft extensions | Measurement sampling |
-| Clifft 0.13.0 | Unitary OpenQASM 2 | Selected basis probabilities |
+| Clifft 0.15.0 | Stim with supported Clifft extensions | Measurement sampling |
+| Clifft 0.15.0 | Unitary OpenQASM 2 | Selected basis probabilities |
 | Google qsim 0.22.1 | Legacy unitary OpenQASM 2 through Cirq | Selected basis probabilities |
 | Google qsim 0.22.1 | OpenQASM 2 with classical measurements | Sampling |
 | Google qsim 0.22.1 | Tested OpenQASM 3 subset through Cirq 1.7.0 | Sampling or selected basis probabilities |
@@ -65,7 +65,7 @@ Physics routes are implemented for the CPU matrix below. Production activation i
 
 | Engine | Submit | Generic input format | Authenticated schema |
 | --- | --- | --- | --- |
-| QuTiP 5.3.1 Lindblad | `POST /api/jobs/lindblad` | `lindblad_model` | `GET /api/schemas/lindblad/1.json` |
+| QuTiP 5.4.0 Lindblad | `POST /api/jobs/lindblad` | `lindblad_model` | `GET /api/schemas/lindblad/1.json` |
 | scqubits 4.3.1 | `POST /api/jobs/scqubits` | `scqubits_model` | `GET /api/schemas/scqubits/1.json` |
 | Patched JoSIM v2.7 | `POST /api/jobs/josim` | `josim_netlist` | `GET /api/schemas/josim/1.json` |
 
@@ -135,7 +135,7 @@ load archives with `allow_pickle=False`. Clients manage batches and state.
 
 ## Classical conditions with Qiskit Aer
 
-Select `"engine": "aer"` and `"operation": "sample"` on `/api/jobs/qasm2` or `/api/jobs/qasm3`. Check `/api/capabilities` first. Aer 0.18.4 runs CPU statevector simulation in double precision, imported by Qiskit 2.6.2 and QASM3 importer 0.6.0. This is an explicit engine choice; requests never switch simulators automatically.
+Select `"engine": "aer"` and `"operation": "sample"` on `/api/jobs/qasm2` or `/api/jobs/qasm3`. Check `/api/capabilities` first. Aer 0.18.4 runs CPU statevector simulation in double precision, imported by Qiskit 2.6.3 and QASM3 importer 0.6.0. This is an explicit engine choice; requests never switch simulators automatically.
 
 QASM2 accepts whole-register equality to an in-range integer followed by one standard gate statement, including register broadcast. QASM3 accepts a scalar bit compared with `true`/`false`, or a whole bit array compared with an in-range integer, followed by flat `if`/`else` blocks. Those blocks may contain standard gates, measurements and reset. Use `if(c==true)` for a scalar QASM3 bit; the selected importer does not accept `if(c==1)` for that type.
 
