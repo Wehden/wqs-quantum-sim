@@ -16,6 +16,20 @@ The application repository owns reference validation, examples and tests. Privat
 
 Existing roles remain distinct: the invitation updater needs narrowly scoped registry mutation; API consumers normally read projected files; workers and observers receive no new Secret access. Deployment permissions themselves can enable secret exposure through changed pod specifications, so the trusted deployment runner remains a privileged boundary even without direct Secret-read RBAC.
 
+### Runner upgrades and tool identity (S2, S3, S6)
+
+A locked source build can produce a different executable with the same version.
+The operator build takes an immutable image and an independently approved plugin
+hash. Only the plugin crosses into the runner build. Credential-free CI uses
+a disposable fixture and must reject changed bytes.
+
+Under the existing release lock, verified replay returns first. A fresh release
+uses the backup hook's tool verifier against the mounted backup configuration
+before writing the preparing ledger, publishing or holding admission. A missing
+or mismatched executable blocks the release with a fixed diagnostic. Capture
+rechecks the tools and still requires encrypted creation and versioned readback.
+This adds no public API, credential access or persistent state.
+
 ## Data Flow (step-by-step; include a Mermaid sequence diagram when useful)
 
 1. An operator provisions or updates a credential using the approved private process.

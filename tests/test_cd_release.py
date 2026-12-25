@@ -113,6 +113,9 @@ class Fake(release.Deployer):
         self.held = False
         self.failure = failure
 
+    def preflight_backup_tools(self):
+        self.calls.append('tools')
+
     def preflight_secrets(self):
         self.calls.append('secrets')
 
@@ -146,7 +149,7 @@ def test_success_order_and_rerun_does_not_redeploy(tmp_path, services):
     deploy = Fake(config(tmp_path))
     record = deploy.deploy(bundle(tmp_path), SHA, '123')
     assert record['status'] == 'verified'
-    assert deploy.calls == ['secrets', 'status', 'publish', 'hold', 'status', 'secrets', 'controller', 'observer', 'admin', 'api', 'smoke', 'status', 'open']
+    assert deploy.calls == ['secrets', 'tools', 'status', 'publish', 'hold', 'status', 'secrets', 'controller', 'observer', 'admin', 'api', 'smoke', 'status', 'open']
     assert not deploy.held
     count = len(deploy.calls)
     assert deploy.deploy(tmp_path, SHA, '123')['status'] == 'verified'
@@ -820,3 +823,41 @@ def test_managed_cutover_keeps_hold_until_managed_acceptance_and_backout(
             ('hold', 'backup', 'verify', 'seal-smoke', 'open')] == [
         'hold', 'backup', 'probe-managed', 'verify', 'seal-smoke', 'probe-legacy', 'probe-managed', 'open',
     ]
+
+
+@pytest.mark.parametrize('previous', [True, False])
+@pytest.mark.parametrize('response', [None, '', 'private-sentinel'])
+def test_backup_tools_block_before_ledger_publish_or_hold(tmp_path, services, monkeypatch, previous, response):
+    cfg = config(tmp_path)
+    ledger = Path(cfg['state_dir']) / 'deployment.json'
+    if previous:
+        ledger.parent.mkdir()
+        ledger.write_text(json.dumps({'status': 'verified', 'sha': 'b' * 40}))
+        original = ledger.read_bytes()
+    path = tmp_path / 'release.json'
+    path.write_text(json.dumps(cfg))
+    monkeypatch.setattr('sys.argv', ['release.py', 'deploy', '--config', str(path), '--sha', SHA,
+                                    '--run-id', '123', '--artifacts', str(bundle(tmp_path))])
+    monkeypatch.delenv('WQS_HELD_GPU_CANARY', raising=False)
+    monkeypatch.setattr(release.Deployer, 'preflight_secrets', lambda self: None)
+    calls = []
+
+    def check_tools(args):
+        calls.append(args)
+        if response is None:
+            raise OSError('private-sentinel')
+        return response
+
+    monkeypatch.setattr(release, 'run', check_tools)
+    monkeypatch.setattr(release, 'write_record', lambda *a: pytest.fail('ledger mutation'))
+    monkeypatch.setattr(release.Deployer, 'control', lambda *a: pytest.fail('admission control'))
+    monkeypatch.setattr(release.Deployer, 'publish', lambda *a: pytest.fail('published'))
+    with pytest.raises(SystemExit) as blocked:
+        release.main()
+    assert str(blocked.value) == 'Release blocked [backup_tools]: verify the runner binaries and approved backup pins'
+    assert calls == [[release.sys.executable, '-m', 'tools.backup.live', '--check-tools',
+                      '--config', '/private/backup/config.json']]
+    if previous:
+        assert ledger.read_bytes() == original
+    else:
+        assert not ledger.exists()

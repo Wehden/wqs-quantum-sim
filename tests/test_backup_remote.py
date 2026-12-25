@@ -312,3 +312,46 @@ def test_live_storage_refuses_unversioned_generation(tmp_path, version):
     with pytest.raises(ValueError, match='versioned object required'):
         storage.put(ciphertext)
     assert not hasattr(storage, 'receipt')
+
+
+@pytest.mark.parametrize('fault', [
+    None, 'missing-config', 'missing-plugin', 'wrong-age', 'same-version', 'wrong-version',
+    'invalid-pin', 'missing-pin', 'non-executable', 'relative',
+])
+def test_live_tool_preflight_uses_projected_pins_without_capture(tmp_path, fault):
+    age = tmp_path / 'age'
+    age.write_text('#!/bin/sh\nexit 1\n')  # Never encrypt or contact storage during preflight.
+    age.chmod(0o700)
+    plugin = tmp_path / 'age-plugin-yubikey'
+    marker = tmp_path / 'executed'
+    version = '0.5.2' if fault == 'wrong-version' else '0.5.1'
+    plugin.write_text(f'#!/bin/sh\n[ "$1" = --version ] || exit 1\n: > "{marker}"\necho age-plugin-yubikey {version}\n')
+    plugin.chmod(0o700)
+    cfg = {key: {'path': str(path), 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
+           for key, path in [('age', age), ('plugin', plugin)]}
+    if fault == 'same-version':
+        plugin.write_text(plugin.read_text() + '# changed bytes\n')
+    elif fault == 'missing-plugin':
+        plugin.unlink()
+    elif fault == 'wrong-age':
+        cfg['age']['sha256'] = '0' * 64
+    elif fault == 'invalid-pin':
+        cfg['plugin']['sha256'] = 'private-sentinel'
+    elif fault == 'missing-pin':
+        del cfg['plugin']['sha256']
+    elif fault == 'non-executable':
+        age.chmod(0o600)
+    elif fault == 'relative':
+        cfg['age']['path'] = 'age'
+    versioned = tmp_path / 'versioned'
+    if fault != 'missing-config':
+        versioned.write_text(json.dumps(cfg))
+    projected = tmp_path / 'config.json'
+    projected.symlink_to(versioned)
+    result = subprocess.run([sys.executable, '-m', 'tools.backup.live', '--config', str(projected),
+                             '--check-tools'], text=True, capture_output=True)
+    assert marker.exists() == (fault in (None, 'wrong-version'))
+    if fault is None:
+        assert (result.returncode, result.stdout, result.stderr) == (0, 'backup-tools-verified\n', '')
+    else:
+        assert (result.returncode, result.stdout, result.stderr) == (1, '', 'Backup tool verification failed\n')

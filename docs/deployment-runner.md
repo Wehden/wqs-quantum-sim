@@ -39,12 +39,30 @@ The runner retains its own registration credentials on its private PVC.
 
 ## Runner and Kubernetes configuration
 
-Build from the reviewed commit using `tools/cd/runner.Dockerfile`. Run
-`bash tools/ci/check-deployment-runner.sh` to check the tools in a non-root,
-network-disabled container. CI repeats this on the hosted image lane, without
-production access. Publish the verified runner image to the private registry and
-pin its digest in a private rendering of
+Use BuildKit from the reviewed commit on a trusted build host. Retain a
+known-good Linux/amd64 runner or plugin image by registry digest. It must
+contain the approved executable at `/usr/local/bin/age-plugin-yubikey`.
+Read the independent `plugin.sha256` pin from the existing private backup
+configuration. Keep both inputs and the build log private.
+
+```sh
+bash tools/cd/build-runner.sh "$SOURCE_IMAGE_BY_DIGEST" "$APPROVED_PLUGIN_SHA256" "$CANDIDATE_TAG"
+```
+
+The helper exports just the executable into a temporary directory. The final
+build consumes that directory and checks the bytes before executing the tool.
+The helper then checks the resulting image by ID as the runner user with no
+network, including encryption to disposable public recipients. A missing
+source, mutable reference, wrong pin or failed check blocks promotion. Keep
+the last working image and investigate the source. Never derive a replacement
+pin from a failed build. Only after success publish the checked image to the
+private registry and pin its digest in the private rendering of
 [`runner.example.yaml`](../tools/cd/runner.example.yaml).
+
+For credential-free CI, `bash tools/ci/check-deployment-runner.sh` builds a
+disposable plugin from locked upstream sources, tests the same copy and
+checksum step and confirms a one-byte change fails. The CI image is for
+testing only. Production binary identity comes from the private pin.
 
 The private rendering selects the intended Standpunkt node. It uses one Recreate
 replica, persistent runner/release state and a dedicated Docker daemon with TLS.
@@ -101,9 +119,14 @@ cluster secret-management process. Its keys are:
 | `verify` | `/private/hooks/verify` | Executable acceptance hook |
 | `smoke-api-key` | `/private/auth/smoke-api-key` | Dedicated identity matching `smoke_owner`; provision separately, never log |
 
+Also mount the existing [backup configuration](live-backup-hook.md) at
+`/private/backup/config.json` for both CD and the backup hook. Include its
+referenced inputs in the private rendering. The bootstrap example alone
+cannot pass production preflight.
+
 Hooks must have a shebang and use tools available in the image. If additional
 dependencies are required, add and test them before installing the hooks. Backup
-must verify a complete recoverable set; acceptance must exercise all eight cases
+must verify a complete recoverable set; acceptance must exercise all 21 CPU cases
 in [the release contract](releases.md#private-configuration-contract). Missing
 hooks keep the runner stopped. Never install success stubs. LaminarAuth owns key
 custody and backup work; WQS owns the release hook integration and application
