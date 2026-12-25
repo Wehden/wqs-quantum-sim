@@ -10,6 +10,13 @@ Linux-only worker markers remain explicit. Clifft 0.15.0, Qiskit 2.6.3 and
 QuTiP 5.4.0 must agree with the advertised versions and acceptance verifier.
 The scqubits native and export certificates now bind the new QuTiP version.
 
+The QuTiP 5.4.0 Linux wheel declares BSD-3-Clause but omits the license
+text. Both worker images ship [the original notice](../../../vendor/qutip/5.4.0/LICENSE.txt)
+from `qutip-5.4.0/LICENSE.txt` in the source archive pinned by `uv.lock`.
+The ordinary suite checks the archive and notice hashes. The image proof reads
+`/usr/share/doc/qutip/<installed-version>/LICENSE.txt` and requires the same
+notice hash. The other packages retain their wheel notices.
+
 QuTiP 5.4 routes Vern7 derivatives through `integrator/_rhs.pyx`. The bound
 `QobjEvo.matmul_data` path uses the supplied output buffer. The tableau,
 initialization calls, ten stages, six dense-output stages and failed-advance
