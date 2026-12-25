@@ -229,11 +229,9 @@ def reconcile(api, path):
     state = json.loads(path.read_text())
     attempt = identity(state["runner"], state["generation"])
     run_id = state["image"]
-    parent = api("GET", RUNS + str(attempt.parent))
-    require(
-        parent["run_attempt"] == attempt.attempt and parent["status"] == "in_progress",
-        "Inactive parent after dispatch",
-    )
+    # Reconcile the exact attempt and its live hosted job, even if GitHub
+    # temporarily reports the aggregate run as queued during job fan-out.
+    parent = controller(api, attempt, receipt=True)
     monitored = monitor(api, attempt, parent, run_id, state["started"])
     if isinstance(monitored, str):
         write_child_receipt(path, dict(state, terminal=True))

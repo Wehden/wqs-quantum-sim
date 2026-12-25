@@ -474,3 +474,89 @@ def test_first_live_assignment_deadline(monkeypatch, observed, outcome):
         assert run["conclusion"] == final["conclusion"] == outcome
         assert final["runner_id"] == 42
     assert actions == ["wait" if observed < 120 else "cancel"]
+
+
+@pytest.mark.parametrize("run_id", [1, 5])
+def test_active_run_waits_for_same_attempt_without_dispatch(monkeypatch, run_id):
+    a, data = fixture(monkeypatch)
+    delays = []
+    monkeypatch.setattr(lane.time, "sleep", delays.append)
+
+    def delayed(method, path, body=None):
+        result = fake(data)(method, path, body)
+        if path == f"/actions/runs/{run_id}" and not delays:
+            return dict(result, status="queued")
+        return result
+
+    assert lane.authorize(delayed, a, 5)["id"] == 1
+    assert delays == [2]
+
+
+@pytest.mark.parametrize("change", [
+    {"status": "completed"}, {"status": "waiting"}, {"status": "unknown"},
+    {"run_attempt": 3}, {"id": 99}, {"conclusion": "cancelled"},
+])
+def test_active_run_never_accepts_changed_or_terminal_attempt(monkeypatch, change):
+    delays = []
+    monkeypatch.setattr(lane.time, "sleep", delays.append)
+    row = dict(id=1, run_attempt=2, status="queued")
+    with pytest.raises(ValueError):
+        lane.active_run(lambda: dict(row, **change) if delays else row, 1, 2)
+    assert delays == [2]
+
+
+def test_queued_readback_is_bounded(monkeypatch):
+    delays = []
+    monkeypatch.setattr(lane.time, "sleep", delays.append)
+    monkeypatch.setattr(lane.time, "monotonic", lambda: sum(delays))
+    with pytest.raises(ValueError, match="remained queued"):
+        lane.active_run(lambda: dict(id=1, run_attempt=2, status="queued"), 1, 2)
+    assert sum(delays) == 20
+
+
+def test_monitor_rechecks_running_hosted_controller(tmp_path, monkeypatch):
+    from tools.ci import image_controller as control
+
+    a, data = fixture(monkeypatch)
+    for key, value in dict(GITHUB_RUN_ID="1", GITHUB_RUN_ATTEMPT="2", GITHUB_SHA=SHA, PIN=CHILD).items():
+        monkeypatch.setenv(key, value)
+    path = tmp_path / "intent"
+    path.write_text(json.dumps(dict(runner=a.runner, generation=a.generation, image=5, started=123)))
+    data["/actions/runs/1/attempts/2/jobs"]["jobs"][0]["status"] = "completed"
+    with pytest.raises(ValueError, match="Missing active hosted controller"):
+        control.reconcile(fake(data), path)
+
+
+def test_monitor_waits_for_same_parent_and_keeps_original_assignment_deadline(tmp_path, monkeypatch, capsys):
+    from tools.ci import image_controller as control
+
+    a, data = fixture(monkeypatch)
+    for key, value in dict(GITHUB_RUN_ID="1", GITHUB_RUN_ATTEMPT="2", GITHUB_SHA=SHA, PIN=CHILD).items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.delenv("WQS_DOCKER_PARENT_SHA256")
+    path = tmp_path / "intent"
+    state = dict(runner=a.runner, generation=a.generation, image=5, started=123)
+    path.write_text(json.dumps(state))
+    delays = []
+    monkeypatch.setattr(lane.time, "sleep", delays.append)
+    parent = data["/actions/runs/1"]
+
+    def delayed(method, route, body=None):
+        result = fake(data)(method, route, body)
+        if result is parent and len(delays) < 2:
+            return dict(parent, status="queued")
+        return result
+
+    class MonitoringStarted(Exception):
+        pass
+
+    def observe(api, attempt, observed, run_id, started):
+        assert (attempt, observed, run_id, started) == (a, parent, 5, 123)
+        raise MonitoringStarted
+
+    monkeypatch.setattr(control, "monitor", observe)
+    with pytest.raises(MonitoringStarted):
+        control.reconcile(delayed, path)
+    assert delays == [2, 2]
+    assert json.loads(path.read_text()) == state
+    assert capsys.readouterr().out.count("Run 1 attempt 2 reported queued") == 1
