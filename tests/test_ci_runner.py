@@ -18,6 +18,8 @@ def test_stateful_slots_keep_credentials_and_privileges_separate():
     assert 'volumes' not in pod  # no shared runner PVC, host paths, or production secrets
     runner = pod['containers'][0]
     assert runner['securityContext']['runAsNonRoot'] is True
+    assert pod['initContainers'][0]['image'] == runner['image']
+    assert '@sha256:' in runner['image']
     assert runner['resources'] == {'requests': {'cpu': '500m', 'memory': '512Mi'},
                                    'limits': {'cpu': '3', 'memory': '3Gi'}}
     env = {e['name']: e for e in runner['env']}
