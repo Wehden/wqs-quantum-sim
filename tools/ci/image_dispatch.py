@@ -390,9 +390,19 @@ def output(**values):
             print(f"{key}={value}", file=out)
 
 
-if __name__ == "__main__":
-    require(os.environ["GITHUB_REF"] == "refs/heads/" + BRANCH, "Wrong dispatch ref")
-    inputs = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())["inputs"]
+def parse_dispatch(inputs):
+    """Treat absent optional empty strings as empty, preserving every identity check."""
+    require(isinstance(inputs, dict), "Invalid dispatch envelope")
+    inputs = inputs.copy()
+    for key in ("child", "cuda"):
+        if inputs.get(key) is None:
+            kind = "null" if key in inputs else "omitted"
+            print(f"Dispatch optional input {key} was {kind}. Checking against the expected value.")
+            inputs[key] = ""
+    require(all(isinstance(v, str) for v in inputs.values()), "Non-string dispatch input")
+    required = {"parent", "attempt", "checkout", "runner", "generation", "mode"}
+    require(required <= inputs.keys(), "Missing required dispatch inputs")
+    require(set(inputs) == required | {"child", "cuda"}, "Unexpected dispatch keys")
     attempt = Attempt(
         number(inputs["parent"]),
         number(inputs["attempt"]),
@@ -402,7 +412,16 @@ if __name__ == "__main__":
         os.environ["GITHUB_SHA"],
     )
     child = number(inputs["child"]) if inputs["mode"] == "retired" else None
-    require(inputs == attempt.inputs(child), "Invalid dispatch inputs")
+    expected = attempt.inputs(child)
+    mismatch = sorted(k for k in expected if inputs[k] != expected[k])
+    require(not mismatch, "Dispatch mismatch in " + ", ".join(mismatch))
+    return attempt, child
+
+
+if __name__ == "__main__":
+    require(os.environ["GITHUB_REF"] == "refs/heads/" + BRANCH, "Wrong dispatch ref")
+    inputs = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())["inputs"]
+    attempt, child = parse_dispatch(inputs)
     parent = authorize(api_client(), attempt, number(os.environ["GITHUB_RUN_ID"]), child)
     if not child and not Path("busy.json").exists():
         output(
