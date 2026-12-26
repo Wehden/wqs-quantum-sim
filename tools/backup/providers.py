@@ -79,18 +79,18 @@ class AgeEncryption:
         return True
 
     def checked_binary(self, path, expected):
-        require(path.is_absolute() and path.is_file() and re.fullmatch('[a-f0-9]{64}', expected), 'pinned executable required')
+        require(path.is_absolute() and path.is_file() and os.access(path, os.X_OK)
+                and re.fullmatch('[a-f0-9]{64}', expected), 'pinned executable required')
         with path.open('rb') as source:
             actual = hashlib.file_digest(source, 'sha256').hexdigest()
         require(actual == expected, 'executable digest mismatch')
         return str(path)
 
-    def encrypt(self, archive, destination, members):
-        self.validate_recipients(members)
+    def checked_tools(self, *, require_plugin):
         binary = self.checked_binary(self.executable, self.sha)
         # No HOME, agent sockets, cloud credentials or private age identity env.
         env = {'PATH': '/nonexistent', 'LANG': 'C', 'LC_ALL': 'C'}
-        if any(m['type'].startswith('age-plugin-') for m in members):
+        if require_plugin:
             require(self.plugin is not None, 'pinned YubiKey plugin unavailable')
             plugin = Path(self.plugin['path'])
             require(plugin.name == 'age-plugin-yubikey', 'unexpected plugin name')
@@ -99,6 +99,11 @@ class AgeEncryption:
                                      timeout=self.budget.remaining(10), env=env).stdout.decode().strip()
             require(version == 'age-plugin-yubikey 0.5.1', 'unsupported plugin version')
             env['PATH'] = str(plugin.parent)
+        return binary, env
+
+    def encrypt(self, archive, destination, members):
+        self.validate_recipients(members)
+        binary, env = self.checked_tools(require_plugin=any(m['type'].startswith('age-plugin-') for m in members))
         command = [binary, '--encrypt']
         for member in members:
             command += ['--recipient', member['value']]

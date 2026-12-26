@@ -31,7 +31,7 @@ class API:
         request = urllib.request.Request(self.root + path, method=method,
             data=json.dumps(body).encode() if body is not None else None,
             headers={'Authorization': 'Bearer ' + self.token, 'Accept': 'application/vnd.github+json',
-                     'X-GitHub-Api-Version': '2022-11-28', 'Content-Type': 'application/json'})
+                     'X-GitHub-Api-Version': getattr(self, 'version', '2022-11-28'), 'Content-Type': 'application/json'})
         try:
             with urllib.request.urlopen(request, timeout=10) as response:
                 raw = response.read(2 * 1024 * 1024 + 1)

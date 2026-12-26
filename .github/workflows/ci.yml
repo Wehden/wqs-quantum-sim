@@ -59,10 +59,12 @@ jobs:
     outputs:
       lane: ${{ steps.attempt.outputs.lane }}
       outcome: ${{ steps.attempt.outputs.outcome }}
+      child: ${{ steps.attempt.outputs.child_run_id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+          ref: b1e3e7fa184de2630a5fc0e4d122dcc54773f39a
       - id: attempt
         env:
           GH_TOKEN: ${{ github.token }}
@@ -116,7 +118,7 @@ jobs:
         if: runner.environment == 'github-hosted'
         with:
           python-version: '3.12'
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: runner.environment == 'github-hosted'
         with:
           node-version: '22'
@@ -133,6 +135,7 @@ jobs:
         with:
           name: test-results-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: test-results/*.xml
+          if-no-files-found: error
           retention-days: 14
   hosted:
     name: GitHub-hosted / Clifft + Google qsim + Aer / Python 3.12
@@ -150,7 +153,7 @@ jobs:
         if: runner.environment == 'github-hosted'
         with:
           python-version: '3.12'
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: runner.environment == 'github-hosted'
         with:
           node-version: '22'
@@ -167,9 +170,136 @@ jobs:
         with:
           name: test-results-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: test-results/*.xml
+          if-no-files-found: error
           retention-days: 14
+  image-attempt:
+    name: WQS image assignment
+    if: >-
+      !cancelled() && !inputs.local_parent_run && !inputs.hosted_tests &&
+      github.actor != 'dependabot[bot]' && github.triggering_actor != 'dependabot[bot]' &&
+      vars.WQS_LOCAL_CI_ENABLED == 'true' && vars.WQS_DOCKER_CI_ENABLED == 'true' &&
+      ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.event.repository.id) ||
+       ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 70
+    permissions:
+      contents: read
+      actions: write
+    env:
+      PIN: e949766fb0d6a654938087cfa2038b25282c81d8
+    outputs:
+      lane: ${{ steps.monitor.outputs.lane || steps.assign.outputs.lane }}
+      reason: ${{ steps.monitor.outputs.reason || steps.assign.outputs.reason }}
+      cleanup: ${{ steps.monitor.outputs.cleanup || steps.assign.outputs.cleanup }}
+      runner: ${{ steps.monitor.outputs.runner || steps.assign.outputs.runner }}
+      generation: ${{ steps.monitor.outputs.generation || steps.assign.outputs.generation }}
+      child: ${{ steps.monitor.outputs.child || steps.assign.outputs.child }}
+      job: ${{ steps.monitor.outputs.job || steps.assign.outputs.job }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: e949766fb0d6a654938087cfa2038b25282c81d8
+          persist-credentials: false
+      - id: assign
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WQS_DOCKER_DISPATCH_SHA: ${{ vars.WQS_DOCKER_DISPATCH_SHA }}
+          WQS_DOCKER_PARENT_SHA256: ${{ vars.WQS_DOCKER_PARENT_SHA256 }}
+          WQS_DOCKER_CI_STATUS: ${{ vars.WQS_DOCKER_CI_STATUS }}
+          WQS_LOCAL_CI_ENABLED: ${{ vars.WQS_LOCAL_CI_ENABLED }}
+          WQS_DOCKER_CI_ENABLED: ${{ vars.WQS_DOCKER_CI_ENABLED }}
+          WQS_HELD_GPU_CANARY: ${{ vars.WQS_HELD_GPU_CANARY }}
+        run: exec python3 -m tools.ci.image_controller
+      - name: Publish image dispatch identity
+        if: steps.assign.outputs.submitted == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: image-submitted-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/image-submitted.json
+          if-no-files-found: error
+          retention-days: 1
+      - id: monitor
+        if: steps.assign.outputs.submitted == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WQS_DOCKER_DISPATCH_SHA: ${{ vars.WQS_DOCKER_DISPATCH_SHA }}
+          WQS_HELD_GPU_CANARY: ${{ vars.WQS_HELD_GPU_CANARY }}
+        run: exec python3 -m tools.ci.image_controller --monitor
+      - name: Reconcile image dispatch after interruption
+        if: always()
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WQS_DOCKER_DISPATCH_SHA: ${{ vars.WQS_DOCKER_DISPATCH_SHA }}
+        run: exec python3 -m tools.ci.image_controller --cleanup
+  image-transfer:
+    name: Verify and retain tested images
+    needs: image-attempt
+    if: needs.image-attempt.outputs.lane == 'local' && needs.image-attempt.outputs.cleanup == 'retired'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    env:
+      PIN: e949766fb0d6a654938087cfa2038b25282c81d8
+      WQS_DOCKER_DISPATCH_SHA: ${{ vars.WQS_DOCKER_DISPATCH_SHA }}
+      SLOT: ${{ needs.image-attempt.outputs.runner }}
+      GENERATION: ${{ needs.image-attempt.outputs.generation }}
+      CHILD: ${{ needs.image-attempt.outputs.child }}
+      JOB_ID: ${{ needs.image-attempt.outputs.job }}
+    outputs:
+      verified: ${{ steps.verify.outputs.verified }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: e949766fb0d6a654938087cfa2038b25282c81d8
+          persist-credentials: false
+      - id: fetch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WQS_HELD_GPU_CANARY: ${{ vars.WQS_HELD_GPU_CANARY }}
+        run: python3 -m tools.ci.image_artifacts fetch
+      - id: physics
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: physics-image-results-${{ github.run_id }}-${{ github.run_attempt }}
+          path: physics-joined.xml
+          if-no-files-found: error
+          retention-days: 14
+      - id: archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ${{ steps.fetch.outputs.name }}
+          path: verified-images/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 14 || 1 }}
+      - id: cuda
+        if: steps.fetch.outputs.staging == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: wqs-cuda-staging-${{ github.sha }}
+          path: verified-images/worker-qsim-cuda.*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NAME: ${{ steps.fetch.outputs.name }}
+          STAGING: ${{ steps.fetch.outputs.staging }}
+          ARCHIVE_ID: ${{ steps.archive.outputs.artifact-id }}
+          PHYSICS_ID: ${{ steps.physics.outputs.artifact-id }}
+          CUDA_ID: ${{ steps.cuda.outputs.artifact-id }}
+        run: python3 -m tools.ci.image_artifacts verify
   worker-image:
-    if: ${{ !inputs.local_parent_run }}
+    needs: image-attempt
+    if: >-
+      always() && !cancelled() && !inputs.local_parent_run &&
+      (needs.image-attempt.result == 'skipped' ||
+       (needs.image-attempt.result == 'success' && needs.image-attempt.outputs.lane == 'hosted' &&
+        needs.image-attempt.outputs.cleanup == 'unused'))
     name: GitHub-hosted / API, controller and worker images
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -211,9 +341,11 @@ jobs:
           retention-days: 14
   result:
     name: CI result and path
-    needs: [route, attempt, hosted, worker-image]
+    needs: [route, attempt, hosted, image-attempt, image-transfer, worker-image]
     if: always() && !inputs.local_parent_run
     runs-on: ubuntu-24.04
+    permissions:
+      actions: read
     steps:
       - name: Report actual execution and gate the result
         env:
@@ -223,25 +355,98 @@ jobs:
           ATTEMPT_LANE: ${{ needs.attempt.outputs.lane }}
           ATTEMPT_OUTCOME: ${{ needs.attempt.outputs.outcome }}
           IMAGE_RESULT: ${{ needs.worker-image.result }}
+          CONTROL: ${{ needs.image-attempt.result }}
+          IMAGE_LANE: ${{ needs.image-attempt.outputs.lane }}
+          IMAGE_REASON: ${{ needs.image-attempt.outputs.reason }}
+          IMAGE_CHILD: ${{ needs.image-attempt.outputs.child }}
+          IMAGE_RUNNER: ${{ needs.image-attempt.outputs.runner }}
+          IMAGE_JOB: ${{ needs.image-attempt.outputs.job }}
+          CLEANUP: ${{ needs.image-attempt.outputs.cleanup }}
+          TRANSFER: ${{ needs.image-transfer.result }}
+          VERIFIED: ${{ needs.image-transfer.outputs.verified }}
+          ENABLED: ${{ vars.WQS_LOCAL_CI_ENABLED == 'true' && vars.WQS_DOCKER_CI_ENABLED == 'true' }}
+          REQUESTED: ${{ inputs.hosted_tests }}
           HOSTED_RESULT: ${{ needs.hosted.result }}
         run: |
           python3 - <<'PY'
           import os
-          local_ok = os.environ['ATTEMPT_RESULT'] == 'success' and os.environ['ATTEMPT_OUTCOME'] == 'success'
-          capacity = os.environ['ATTEMPT_RESULT'] == 'success' and os.environ['ATTEMPT_LANE'] == 'hosted' and os.environ['ATTEMPT_OUTCOME'] == 'capacity_unavailable'
-          if os.environ['ROUTE'] == 'local' and local_ok:
-              detail = 'Local execution passed; hosted tests skipped.'
-              passed = os.environ['HOSTED_RESULT'] == 'skipped'
-          elif os.environ['ROUTE'] == 'hosted' or capacity:
-              detail = 'Local capacity unavailable or hosted requested. Hosted tests: ' + os.environ['HOSTED_RESULT'] + '.'
-              passed = os.environ['HOSTED_RESULT'] == 'success'
+          e = os.environ
+          local_ok = (e['ATTEMPT_RESULT'],e['ATTEMPT_LANE'],e['ATTEMPT_OUTCOME']) == ('success','local','success')
+          capacity = (e['ATTEMPT_RESULT'],e['ATTEMPT_LANE'],e['ATTEMPT_OUTCOME']) == ('success','hosted','capacity_unavailable')
+          direct = e['ROUTE'] == 'hosted' and e['ATTEMPT_RESULT'] == 'skipped'
+          if e['ROUTE'] == 'local' and local_ok:
+              detail = 'Local tests passed, GitHub-hosted tests skipped.'
+              passed = e['HOSTED_RESULT'] == 'skipped'
+          elif direct or (e['ROUTE'] == 'local' and capacity):
+              detail = ('Local tests skipped by routing' if direct else 'Local test capacity unavailable') + '. GitHub-hosted tests ' + e['HOSTED_RESULT'] + '.'
+              passed = e['HOSTED_RESULT'] == 'success'
           else:
-              detail = 'Local execution or admission controller failed. No hosted retry.'
+              detail = 'Local execution or admission failed. No GitHub-hosted retry.'
               passed = False
-          detail += ' Release images and deployment runner tools (GitHub-hosted): ' + os.environ['IMAGE_RESULT'] + '.'
-          passed = passed and os.environ['IMAGE_RESULT'] == 'success'
+          state = (e['CONTROL'], e['IMAGE_LANE'], e['CLEANUP'])
+          detail += '\n\nImages and deployment runner tools. '
+          if state == ('success','local','retired'):
+              detail += f"Local child {e['IMAGE_CHILD']} job {e['IMAGE_JOB']} runner {e['IMAGE_RUNNER']} retired. GitHub-hosted build skipped. Hosted transfer {e['TRANSFER']}."
+              images = (all(e[key].isdigit() and int(e[key]) > 0 for key in ('IMAGE_CHILD','IMAGE_JOB','IMAGE_RUNNER'))
+                        and e['IMAGE_RESULT']=='skipped' and e['TRANSFER']=='success' and e['VERIFIED']=='true')
+          elif state in (('skipped','',''), ('success','hosted','unused')):
+              reason = e['IMAGE_REASON'] or ('requested' if e['REQUESTED']=='true' else 'disabled' if e['ENABLED']!='true' else 'event policy')
+              detail += f"Local build skipped ({reason}). GitHub-hosted build {e['IMAGE_RESULT']}. Transfer skipped."
+              images = os.environ['IMAGE_RESULT'] == 'success' and e['TRANSFER']=='skipped' and not e['VERIFIED']
+          else:
+              detail += f"Image controller {e['CONTROL']}. See WQS image assignment for the child, runner and retirement evidence. No hosted retry."
+              images = False
           print(detail)
-          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as out:
-              out.write('## Actual CI path\n\n' + detail + '\n\nBoth test lanes cover circuit and physics API contracts, installed SkyPilot contracts, and console behavior. Deployable image checks, mandatory native physics lifecycle/release/example proofs and the credential-free deployment-runner tool check run separately on GitHub-hosted infrastructure because the isolated Standpunkt runner has no Docker daemon. Native physics proof uses real isolated numerical workers with synthetic placement; live SkyPilot/release acceptance remains separate. Routing and this result report run on GitHub-hosted infrastructure.\n')
-          raise SystemExit(0 if passed and os.environ['ROUTE_RESULT'] == 'success' else 1)
+          with open(e['GITHUB_STEP_SUMMARY'], 'a') as out:
+              out.write('## Actual CI path\n\n' + detail + '\n\nRouting, dispatch, validation, transfer and reporting use hosted coordination. Both image paths require native physics lifecycle, release and example proofs with synthetic placement. Live release acceptance is separate.\n')
+          raise SystemExit(0 if passed and images and e['ROUTE_RESULT']=='success' else 1)
+          PY
+      - name: Record real jobs and required artifacts
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TEST_CHILD: ${{ needs.attempt.outputs.child }}
+          LOCAL_TESTS: ${{ needs.attempt.outputs.outcome == 'success' }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request
+          e = os.environ
+          parent, attempt = e['GITHUB_RUN_ID'], e['GITHUB_RUN_ATTEMPT']
+          def read(run, path, key):
+              url = f"https://api.github.com/repos/{e['GITHUB_REPOSITORY']}/actions/runs/{run}/{path}?per_page=100"
+              req = urllib.request.Request(url,headers={'Authorization':'Bearer '+e['GH_TOKEN']})
+              with urllib.request.urlopen(req,timeout=15) as stream:
+                  data = json.load(stream)
+              if len(data[key]) != data['total_count']:
+                  raise SystemExit('Incomplete inventory')
+              return data[key]
+          def report(run, number):
+              jobs = read(run,f'attempts/{number}/jobs','jobs')
+              with open(e['GITHUB_STEP_SUMMARY'],'a') as out:
+                  for job in jobs:
+                      print(f"- {run}/{number} {job['name']} job {job['id']} runner {job['runner_id']} {job['conclusion'] or job['status']}",file=out)
+          def required(run,names):
+              files = read(run,'artifacts','artifacts')
+              for name in names:
+                  found = [item for item in files if item['name']==name]
+                  if len(found)!=1 or found[0]['expired'] or not found[0].get('digest'):
+                      raise SystemExit('Missing or ambiguous '+name)
+                  with open(e['GITHUB_STEP_SUMMARY'],'a') as out:
+                      print(f"- {name} artifact {found[0]['id']} {found[0]['digest']}",file=out)
+          report(parent,attempt)
+          expected = [f'physics-image-results-{parent}-{attempt}']
+          if e['GITHUB_EVENT_NAME']=='push' and e['GITHUB_REF']=='refs/heads/main':
+              expected.append('wqs-release-'+e['GITHUB_SHA'])
+          child = e['TEST_CHILD']
+          if child:
+              if not child.isdigit():
+                  raise SystemExit('Invalid test child ID')
+              report(child,'1')
+          if e['LOCAL_TESTS']=='true':
+              if not child:
+                  raise SystemExit('Missing test child')
+              required(child,[f'test-results-local-{child}-1'])
+          else:
+              expected.append(f'test-results-hosted-{parent}-{attempt}')
+          required(parent,expected)
           PY

@@ -88,3 +88,18 @@ def test_named_rbac_matches_example_configuration():
     assert set(rules['secrets']['resourceNames']) == {s['name'] for s in config['required_secrets']}
     assert set(rules['deployments']['resourceNames']) == {r['deployment'] for r in config['roles'].values()}
     assert binding['subjects'][0]['name'] == 'wqs-deployer'
+
+
+@pytest.mark.parametrize('source,pin', [
+    ('registry.example.invalid/runner:latest', 'a' * 64),
+    ('registry.example.invalid/runner@sha256:123', 'a' * 64),
+    ('registry.example.invalid/runner@sha256:' + 'a' * 64, ''),
+    ('registry.example.invalid/runner@sha256:' + 'a' * 64, 'z' * 64),
+    ('', 'a' * 64),
+])
+def test_operator_build_requires_immutable_source_and_independent_pin(tmp_path, source, pin):
+    result = subprocess.run(['/bin/bash', ROOT / 'tools/cd/build-runner.sh', source, pin, 'runner:test'],
+                            capture_output=True, text=True, env={'PATH': str(tmp_path)})
+    assert result.returncode == 2
+    assert result.stderr.startswith('Usage:')
+    assert 'registry.example.invalid' not in result.stderr

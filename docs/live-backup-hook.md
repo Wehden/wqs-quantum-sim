@@ -79,11 +79,22 @@ objects, but never promotes based on a partial object or old receipt.
 
 ## Tools, credentials and storage
 
-The runner image builds age-plugin-yubikey 0.5.1 from its pinned upstream commit
-and locked dependencies. It installs only the public-recipient plugin and its
-runtime library. No device, PIN, passphrase or private recovery identity belongs
-in this runner. Record hashes of the installed age and plugin binaries in private
-configuration; a mismatched executable fails before encryption.
+The [runner build](deployment-runner.md#runner-and-kubernetes-configuration)
+preserves the approved age-plugin-yubikey 0.5.1 executable across runner
+upgrades. Recompiling the same upstream revision can change the binary hash.
+No device, PIN, passphrase or private recovery identity belongs in this runner.
+
+From the reviewed checkout on the runner, check the installed age and plugin
+against the mounted pins without capturing data or contacting storage.
+
+```sh
+python3 -m tools.backup.live --check-tools --config /private/backup/config.json
+```
+
+For new releases CD runs this check before publication or admission hold.
+Only `backup-tools-verified` with exit status zero passes. The live hook
+rechecks the tools during encryption. A tool check supplies no creation,
+readback or recovery evidence.
 
 Project configuration and existing public recipients through a Secret volume.
 Kubernetes atomic-version symlinks are resolved once for explicitly named config,
