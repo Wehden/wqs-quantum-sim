@@ -142,7 +142,7 @@ def _run_trajectories(request, model, arrays, segments, work):
 
 def _verify_runtime(solver):
     # This source-derived bound is valid only for the frozen native tableau.
-    if qt.__version__ != '5.3.1' or np.__version__ != '2.5.5':
+    if qt.__version__ != '5.4.0' or np.__version__ != '2.5.5':
         raise ValueError('execution_policy_mismatch: Lindblad runtime version')
     source = qt.__file__.rsplit('/', 1)[0] + '/solver/integrator/explicit_rk.pyx'
     try:
@@ -150,14 +150,14 @@ def _verify_runtime(solver):
             digest = hashlib.sha256(stream.read(131073)).hexdigest()
     except OSError:
         raise ValueError('execution_policy_mismatch: Lindblad integrator source') from None
-    if (digest != 'a2b6f7d8e1c4cdce982d8d11f8a4bcfd353ee9bcd833c4c7fa5eace763c7b01e'
+    if (digest != 'fdaed0d8e38deacc8acfb2f9448f53da7b1ab01f1e0f4afe82378ad019604fe1'
             or IntegratorVern7.tableau['a'].shape != (16, 16)
             or len(IntegratorVern7.tableau['b']) != 10):
         raise ValueError('execution_policy_mismatch: Lindblad integrator source/tableau')
     if solver == 'mc':
         for filename, expected_hash in (
-                ('mcsolve.py', '68c1810dc3f8d48e5edf6a7b5eaea47c40442be0ee5e431469e607cfb217b7bf'),
-                ('multitraj.py', 'a2f2f2e77b9d95e7653042dceff27d9b5d01184cf1c293cd679f8842e07ec8f6')):
+                ('mcsolve.py', '0391cccb6f0af617632c324dd9da027997c7548aabef22bcb695acda1b4d80fd'),
+                ('multitraj.py', '57cb627ffbc5fb77ab5bdddf18f6af1e50ffecdcfbc1e71324946b4befca4747')):
             try:
                 with open(qt.__file__.rsplit('/', 1)[0]+'/solver/'+filename, 'rb') as stream:
                     native_hash = hashlib.sha256(stream.read(131073)).hexdigest()

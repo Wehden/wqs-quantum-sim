@@ -6,6 +6,9 @@ case "$workers" in
   1|2) ;;
   *) echo 'WQS_TEST_WORKERS must be 1 or 2' >&2; exit 2 ;;
 esac
+# The API project resolves the local root package through its own lock.
+uv lock --check
+uv lock --check --project deploy/api
 age_dir=$(bash tools/ci/install-age.sh)
 export PATH="$age_dir:$PATH"
 uv sync --frozen --extra worker --extra controller --extra backup

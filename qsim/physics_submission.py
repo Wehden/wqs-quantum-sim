@@ -121,7 +121,7 @@ def physics_capabilities(enabled_certificates: Mapping) -> Mapping[str, dict]:
                 continue
             enabled.append(operation)
         if enabled:
-            result[engine] = {'version': {'lindblad':'5.3.1','scqubits':'4.3.1','josim':'2.7'}[engine],
+            result[engine] = {'version': {'lindblad':'5.4.0','scqubits':'4.3.1','josim':'2.7'}[engine],
                              'default': False, 'input_formats': {_FORMATS[engine]: enabled},
                              'device': 'CPU', 'precision': 'float64/complex128',
                              'schema': '/api/schemas/'+engine+'/1.json'}

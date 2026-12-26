@@ -11,6 +11,18 @@ import tempfile
 import unittest
 
 
+QUTIP_NOTICE_SHA256 = '7bb5cf18e69c6321d9283f5fa390480417466d03344bf30190ef15303eb8fd39'
+
+
+def test_qutip_source_notice_matches_locked_release():
+    import tomllib
+    packages = tomllib.loads(Path('uv.lock').read_text())['package']
+    [qutip] = [package for package in packages if package['name'] == 'qutip']
+    assert qutip['sdist']['hash'] == 'sha256:6b2bdeb401b6d80ad1bc70f40e7b3015d3133c18a01ace871bfa1ce2903acc46'
+    notice = Path('vendor/qutip') / qutip['version'] / 'LICENSE.txt'
+    assert hashlib.sha256(notice.read_bytes()).hexdigest() == QUTIP_NOTICE_SHA256
+
+
 @unittest.skipUnless(os.environ.get('WQS_IMAGE_TEST') == '1', 'Run tools/ci/check-worker.sh for actual image checks')
 class PhysicsWorkerImage(unittest.TestCase):
     def _envelope(self, body):
@@ -46,7 +58,10 @@ class PhysicsWorkerImage(unittest.TestCase):
         code = "from qsim import worker; import sys; assert not any(n in sys.modules for n in ('qutip','scqubits','scipy','numpy','qsim.auth','qsim.store','qsim.controller'))"
         subprocess.run([sys.executable, '-c', code], check=True)
         import importlib.metadata
-        for distribution in ('numpy', 'scipy', 'qutip', 'scqubits'):
+        # Independently packaged from the locked sdist because the wheel omits the notice.
+        notice = Path('/usr/share/doc/qutip') / importlib.metadata.version('qutip') / 'LICENSE.txt'
+        self.assertEqual(hashlib.sha256(notice.read_bytes()).hexdigest(), QUTIP_NOTICE_SHA256)
+        for distribution in ('numpy', 'scipy', 'scqubits'):
             notices = [f for f in importlib.metadata.files(distribution) if 'license' in str(f).lower()]
             self.assertTrue(notices, distribution)
             self.assertTrue(all(Path(importlib.metadata.distribution(distribution).locate_file(f)).is_file()
