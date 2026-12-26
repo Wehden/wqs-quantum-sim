@@ -116,6 +116,18 @@ ordinary-CI security boundary in namespace `wqs-ci`, with a new StatefulSet name
 with cached registration belonging to another slot. It removes the short-lived
 registration token from the runner process environment after setup.
 
+For an existing two-slot pool, update only the `owner` init container and
+`runner` image references to the same digest. The example stages a future
+four-slot resource profile. Applying it wholesale would change the current
+pool size and per-slot reservations. Keep the existing PVCs and registration
+IDs. The current entrypoint accepts only slots 0 and 1.
+
+Use a rolling-update partition of 1 while updating idle slot 1, then verify
+its GitHub ID, `wqs-ci-local` label, listener version and online status. Wait
+until slot 0 is idle before returning the partition to 0. Repeat the checks
+for slot 0. If a listener fails, stop and restore the previous image digest
+for both containers, keeping the same PVCs and checking idle state first.
+
 Build from the reviewed commit:
 
 ```bash
