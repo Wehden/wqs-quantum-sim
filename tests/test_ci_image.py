@@ -195,7 +195,7 @@ def test_parent_pins_all_write_and_transfer_code():
     jobs = workflow["jobs"]
     pins = {
         "attempt": "b1e3e7fa184de2630a5fc0e4d122dcc54773f39a",
-        "image-attempt": "c58e0290333c91ad05ed5d2e20f2ac7b0f9ddd1f",
+        "image-attempt": "bdb85350c6f0ee30f260acde1b4b8bad87046a14",
     }
     assert {name for name, job in jobs.items() if job.get("permissions", {}).get("actions") == "write"} == set(
         pins
@@ -661,3 +661,45 @@ def test_monitor_waits_for_same_parent_and_keeps_original_assignment_deadline(tm
     assert delays == [2, 2]
     assert json.loads(path.read_text()) == state
     assert capsys.readouterr().out.count("Run 1 attempt 2 reported queued") == 1
+
+
+@pytest.mark.parametrize("retired", [False, True])
+@pytest.mark.parametrize("empty", ["empty", "missing", "null"])
+def test_dispatch_optional_fields(monkeypatch, retired, empty, capsys):
+    a, _ = fixture(monkeypatch)
+    monkeypatch.setenv("GITHUB_SHA", CHILD)
+    monkeypatch.setenv("WQS_HELD_GPU_CANARY", "")
+    child = 5 if retired else None
+    inputs = a.inputs(child)
+    for key in (["cuda"] if retired else ["child", "cuda"]):
+        if empty == "missing":
+            del inputs[key]
+        elif empty == "null":
+            inputs[key] = None
+    assert lane.parse_dispatch(inputs) == (a, child)
+    log = capsys.readouterr().out
+    assert bool(log) == (empty != "empty")
+    assert a.checkout not in log and a.generation not in log
+
+
+@pytest.mark.parametrize("bad", [
+    {"mode": "retired"}, {"mode": "other"}, {"child": "9"}, {"cuda": "x"},
+    {"extra": ""}, {"parent": 1}, {"generation": None}, {"cuda": False},
+])
+def test_dispatch_rejects_unapproved_inputs(monkeypatch, bad):
+    a, _ = fixture(monkeypatch)
+    monkeypatch.setenv("GITHUB_SHA", CHILD)
+    monkeypatch.setenv("WQS_HELD_GPU_CANARY", "")
+    with pytest.raises(ValueError):
+        lane.parse_dispatch(dict(a.inputs(), **bad))
+
+
+def test_dispatch_never_defaults_a_required_value_or_configured_cuda(monkeypatch):
+    a, _ = fixture(monkeypatch)
+    monkeypatch.setenv("GITHUB_SHA", CHILD)
+    monkeypatch.setenv("WQS_HELD_GPU_CANARY", SHA)
+    for key in a.inputs(5):
+        values = a.inputs(5)
+        del values[key]
+        with pytest.raises(ValueError):
+            lane.parse_dispatch(values)

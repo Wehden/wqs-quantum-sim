@@ -186,7 +186,7 @@ jobs:
       contents: read
       actions: write
     env:
-      PIN: c58e0290333c91ad05ed5d2e20f2ac7b0f9ddd1f
+      PIN: bdb85350c6f0ee30f260acde1b4b8bad87046a14
     outputs:
       lane: ${{ steps.monitor.outputs.lane || steps.assign.outputs.lane }}
       reason: ${{ steps.monitor.outputs.reason || steps.assign.outputs.reason }}
@@ -198,7 +198,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: c58e0290333c91ad05ed5d2e20f2ac7b0f9ddd1f
+          ref: bdb85350c6f0ee30f260acde1b4b8bad87046a14
           persist-credentials: false
       - id: assign
         env:
@@ -242,7 +242,7 @@ jobs:
       contents: read
       actions: read
     env:
-      PIN: c58e0290333c91ad05ed5d2e20f2ac7b0f9ddd1f
+      PIN: bdb85350c6f0ee30f260acde1b4b8bad87046a14
       WQS_DOCKER_DISPATCH_SHA: ${{ vars.WQS_DOCKER_DISPATCH_SHA }}
       SLOT: ${{ needs.image-attempt.outputs.runner }}
       GENERATION: ${{ needs.image-attempt.outputs.generation }}
@@ -253,7 +253,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: c58e0290333c91ad05ed5d2e20f2ac7b0f9ddd1f
+          ref: bdb85350c6f0ee30f260acde1b4b8bad87046a14
           persist-credentials: false
       - id: fetch
         env:
