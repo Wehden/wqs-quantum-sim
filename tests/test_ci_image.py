@@ -602,3 +602,45 @@ def test_dispatch_never_defaults_a_required_value_or_configured_cuda(monkeypatch
         del values[key]
         with pytest.raises(ValueError):
             lane.parse_dispatch(values)
+
+
+@pytest.mark.parametrize("retired", [False, True])
+def test_wait_for_published_dispatch_title(monkeypatch, retired):
+    attempt, data = fixture(monkeypatch)
+    delays = []
+    monkeypatch.setattr(lane.time, "sleep", delays.append)
+
+    def read(method, path):
+        assert (method, path) == ("GET", "/actions/runs/5")
+        child = data[path]
+        return (dict(child, display_title=attempt.title(retired)) if delays
+                else dict(child, status="queued", display_title="CI"))
+
+    run = lane.child_run(read, attempt, data["/actions/runs/1"], 5, retired)
+    assert run["display_title"] == attempt.title(retired)
+    assert delays == [2]
+
+
+@pytest.mark.parametrize("change", [
+    {"run_attempt": 2}, {"id": 6}, {"actor": {"id": 1}}, {"head_sha": SHA},
+    {"display_title": "ci-image-1-2-wrong"}, {"status": "in_progress"},
+    {"status": "completed"}, {"conclusion": "cancelled"},
+])
+def test_queued_title_does_not_mask_identity_conflicts(monkeypatch, change):
+    attempt, data = fixture(monkeypatch)
+    child = data["/actions/runs/5"]
+    child.update(status="queued", display_title="CI")
+    child.update(change)
+    monkeypatch.setattr(lane.time, "sleep", lambda _: pytest.fail("unexpected retry"))
+    with pytest.raises(ValueError):
+        lane.child_run(fake(data), attempt, data["/actions/runs/1"], 5, True)
+
+
+def test_dispatch_title_never_published(monkeypatch):
+    attempt, data = fixture(monkeypatch)
+    data["/actions/runs/5"].update(status="queued", display_title="CI")
+    delays = []
+    monkeypatch.setattr(lane.time, "sleep", delays.append)
+    with pytest.raises(ValueError, match="Wrong dispatch title"):
+        lane.child_run(fake(data), attempt, data["/actions/runs/1"], 5, True)
+    assert delays == [2, 2, 2]

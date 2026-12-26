@@ -273,12 +273,30 @@ def unique(api, attempt, parent, retired=False):
 
 
 def child_run(api, attempt, parent, run_id, retired=False):
+    # The POST can return before Actions publishes the computed run-name.
+    # Never accept a placeholder or retry a different identity.
+    expected = attempt.title(retired)
+    for poll in range(4):
+        run = read_dispatch(api, attempt, parent, run_id)
+        title = run["display_title"]
+        if title == expected:
+            return run
+        require(
+            poll < 3 and run["status"] in ("requested", "pending", "queued")
+            and run.get("conclusion") is None and isinstance(title, str)
+            and not title.startswith(("ci-image-", "ci-retired-")),
+            "Wrong dispatch title",
+        )
+        print(f"Waiting for dispatch {run_id} run-name on the same queued attempt.", flush=True)
+        time.sleep(2)
+
+
+def read_dispatch(api, attempt, parent, run_id):
     run = api("GET", RUNS + str(run_id))
     require(
         run["id"] == run_id
         and run["event"] == "workflow_dispatch"
         and run["run_attempt"] == 1
-        and run["display_title"] == attempt.title(retired)
         and run["head_sha"] == attempt.dispatch
         and run["head_branch"] == BRANCH
         and run["workflow_id"] == parent["workflow_id"]
