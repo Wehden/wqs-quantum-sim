@@ -206,8 +206,29 @@ def approval(api, checkout, head):
         )
 
 
+def active_run(read, run_id, attempt):
+    """Wait only for a queued aggregate to catch up. Never repeat a dispatch."""
+    deadline = time.monotonic() + 20
+    for poll in range(11):
+        run = read()
+        require(run["id"] == run_id and run["run_attempt"] == attempt, "Run identity changed")
+        status = run["status"]
+        require(run.get("conclusion") is None, "Run already concluded")
+        if status == "in_progress":
+            return run
+        require(status == "queued", f"Inactive run {run_id}: {status!r}")
+        if poll == 0:
+            print(f"Run {run_id} attempt {attempt} reported queued. Rechecking the same run.", flush=True)
+        if poll == 10 or time.monotonic() + 2 > deadline:
+            raise ValueError(f"Run {run_id} attempt {attempt} remained queued")
+        time.sleep(2)
+
+
 def controller(api, attempt, receipt=False):
-    parent = validate_parent(api, attempt.parent, attempt.attempt, attempt.checkout)
+    parent = active_run(
+        lambda: validate_parent(api, attempt.parent, attempt.attempt, attempt.checkout),
+        attempt.parent, attempt.attempt,
+    )
     require(
         parent["id"] == attempt.parent
         and parent["repository"]["id"] == REPO_ID
@@ -252,12 +273,30 @@ def unique(api, attempt, parent, retired=False):
 
 
 def child_run(api, attempt, parent, run_id, retired=False):
+    # The POST can return before Actions publishes the computed run-name.
+    # Never accept a placeholder or retry a different identity.
+    expected = attempt.title(retired)
+    for poll in range(4):
+        run = read_dispatch(api, attempt, parent, run_id)
+        title = run["display_title"]
+        if title == expected:
+            return run
+        require(
+            poll < 3 and run["status"] in ("requested", "pending", "queued")
+            and run.get("conclusion") is None and isinstance(title, str)
+            and not title.startswith(("ci-image-", "ci-retired-")),
+            "Wrong dispatch title",
+        )
+        print(f"Waiting for dispatch {run_id} run-name on the same queued attempt.", flush=True)
+        time.sleep(2)
+
+
+def read_dispatch(api, attempt, parent, run_id):
     run = api("GET", RUNS + str(run_id))
     require(
         run["id"] == run_id
         and run["event"] == "workflow_dispatch"
         and run["run_attempt"] == 1
-        and run["display_title"] == attempt.title(retired)
         and run["head_sha"] == attempt.dispatch
         and run["head_branch"] == BRANCH
         and run["workflow_id"] == parent["workflow_id"]
@@ -301,7 +340,7 @@ def final_jobs(api, attempt, run, retired=False):
 
 def authorize(api, attempt, run_id, child=None):
     parent = controller(api, attempt, receipt=bool(child))
-    run = child_run(api, attempt, parent, run_id, bool(child))
+    run = active_run(lambda: child_run(api, attempt, parent, run_id, bool(child)), run_id, 1)
     require(
         run["status"] == "in_progress" and unique(api, attempt, parent, bool(child)) == run_id,
         "Invalid or replayed child",
@@ -369,9 +408,19 @@ def output(**values):
             print(f"{key}={value}", file=out)
 
 
-if __name__ == "__main__":
-    require(os.environ["GITHUB_REF"] == "refs/heads/" + BRANCH, "Wrong dispatch ref")
-    inputs = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())["inputs"]
+def parse_dispatch(inputs):
+    """Treat absent optional empty strings as empty, preserving every identity check."""
+    require(isinstance(inputs, dict), "Invalid dispatch envelope")
+    inputs = inputs.copy()
+    for key in ("child", "cuda"):
+        if inputs.get(key) is None:
+            kind = "null" if key in inputs else "omitted"
+            print(f"Dispatch optional input {key} was {kind}. Checking against the expected value.")
+            inputs[key] = ""
+    require(all(isinstance(v, str) for v in inputs.values()), "Non-string dispatch input")
+    required = {"parent", "attempt", "checkout", "runner", "generation", "mode"}
+    require(required <= inputs.keys(), "Missing required dispatch inputs")
+    require(set(inputs) == required | {"child", "cuda"}, "Unexpected dispatch keys")
     attempt = Attempt(
         number(inputs["parent"]),
         number(inputs["attempt"]),
@@ -381,7 +430,16 @@ if __name__ == "__main__":
         os.environ["GITHUB_SHA"],
     )
     child = number(inputs["child"]) if inputs["mode"] == "retired" else None
-    require(inputs == attempt.inputs(child), "Invalid dispatch inputs")
+    expected = attempt.inputs(child)
+    mismatch = sorted(k for k in expected if inputs[k] != expected[k])
+    require(not mismatch, "Dispatch mismatch in " + ", ".join(mismatch))
+    return attempt, child
+
+
+if __name__ == "__main__":
+    require(os.environ["GITHUB_REF"] == "refs/heads/" + BRANCH, "Wrong dispatch ref")
+    inputs = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())["inputs"]
+    attempt, child = parse_dispatch(inputs)
     parent = authorize(api_client(), attempt, number(os.environ["GITHUB_RUN_ID"]), child)
     if not child and not Path("busy.json").exists():
         output(

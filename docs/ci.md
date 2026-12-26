@@ -177,6 +177,23 @@ clean guest before executing the candidate. The hosted controller checks
 retirement against the original runner ID. See **CI result and path** for
 the selected lane, skipped work and job identities.
 
+If Actions temporarily reports the same run and attempt as queued, the
+controller can wait up to ten two-second intervals for an active status.
+It logs the queued readback and keeps the original assignment deadline.
+A changed identity, terminal result or unresolved state fails validation.
+The readback never submits a second dispatch.
+
+Actions can omit empty optional `child` and `cuda` fields from the dispatch
+event. Normalize omitted or null optional fields to empty strings, then
+compare every field against the expected assignment. Retirement always
+requires the original image run ID. A configured CUDA revision must match.
+
+The first run read after a dispatch can precede publication of the computed
+title. While queued, recheck that same run up to three times at two-second
+intervals. Each read must match the repository, bot, workflow, branch, SHA,
+run ID and attempt. A conflicting assignment title stops the check immediately.
+Only the full expected title can pass.
+
 For a PR comparison, record the parent run and attempt, the PR head, and the
 checkout's ordered merge parents and tree. A later main change can leave
 the PR head and workflow approval unchanged while changing the Docker build

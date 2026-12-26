@@ -195,7 +195,7 @@ def test_parent_pins_all_write_and_transfer_code():
     jobs = workflow["jobs"]
     pins = {
         "attempt": "b1e3e7fa184de2630a5fc0e4d122dcc54773f39a",
-        "image-attempt": "e949766fb0d6a654938087cfa2038b25282c81d8",
+        "image-attempt": "efb2eac7a47c2831b8ffe7ffc403e71da523c9ea",
     }
     assert {name for name, job in jobs.items() if job.get("permissions", {}).get("actions") == "write"} == set(
         pins
@@ -575,3 +575,173 @@ def test_first_live_assignment_deadline(monkeypatch, observed, outcome):
         assert run["conclusion"] == final["conclusion"] == outcome
         assert final["runner_id"] == 42
     assert actions == ["wait" if observed < 120 else "cancel"]
+
+
+@pytest.mark.parametrize("run_id", [1, 5])
+def test_active_run_waits_for_same_attempt_without_dispatch(monkeypatch, run_id):
+    a, data = fixture(monkeypatch)
+    delays = []
+    monkeypatch.setattr(lane.time, "sleep", delays.append)
+
+    def delayed(method, path, body=None):
+        result = fake(data)(method, path, body)
+        if path == f"/actions/runs/{run_id}" and not delays:
+            return dict(result, status="queued")
+        return result
+
+    assert lane.authorize(delayed, a, 5)["id"] == 1
+    assert delays == [2]
+
+
+@pytest.mark.parametrize("change", [
+    {"status": "completed"}, {"status": "waiting"}, {"status": "unknown"},
+    {"run_attempt": 3}, {"id": 99}, {"conclusion": "cancelled"},
+])
+def test_active_run_never_accepts_changed_or_terminal_attempt(monkeypatch, change):
+    delays = []
+    monkeypatch.setattr(lane.time, "sleep", delays.append)
+    row = dict(id=1, run_attempt=2, status="queued")
+    with pytest.raises(ValueError):
+        lane.active_run(lambda: dict(row, **change) if delays else row, 1, 2)
+    assert delays == [2]
+
+
+def test_queued_readback_is_bounded(monkeypatch):
+    delays = []
+    monkeypatch.setattr(lane.time, "sleep", delays.append)
+    monkeypatch.setattr(lane.time, "monotonic", lambda: sum(delays))
+    with pytest.raises(ValueError, match="remained queued"):
+        lane.active_run(lambda: dict(id=1, run_attempt=2, status="queued"), 1, 2)
+    assert sum(delays) == 20
+
+
+def test_monitor_rechecks_running_hosted_controller(tmp_path, monkeypatch):
+    from tools.ci import image_controller as control
+
+    a, data = fixture(monkeypatch)
+    for key, value in dict(GITHUB_RUN_ID="1", GITHUB_RUN_ATTEMPT="2", GITHUB_SHA=SHA, PIN=CHILD).items():
+        monkeypatch.setenv(key, value)
+    path = tmp_path / "intent"
+    path.write_text(json.dumps(dict(runner=a.runner, generation=a.generation, image=5, started=123)))
+    data["/actions/runs/1/attempts/2/jobs"]["jobs"][0]["status"] = "completed"
+    with pytest.raises(ValueError, match="Missing active hosted controller"):
+        control.reconcile(fake(data), path)
+
+
+def test_monitor_waits_for_same_parent_and_keeps_original_assignment_deadline(tmp_path, monkeypatch, capsys):
+    from tools.ci import image_controller as control
+
+    a, data = fixture(monkeypatch)
+    for key, value in dict(GITHUB_RUN_ID="1", GITHUB_RUN_ATTEMPT="2", GITHUB_SHA=SHA, PIN=CHILD).items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.delenv("WQS_DOCKER_PARENT_SHA256")
+    path = tmp_path / "intent"
+    state = dict(runner=a.runner, generation=a.generation, image=5, started=123)
+    path.write_text(json.dumps(state))
+    delays = []
+    monkeypatch.setattr(lane.time, "sleep", delays.append)
+    parent = data["/actions/runs/1"]
+
+    def delayed(method, route, body=None):
+        result = fake(data)(method, route, body)
+        if result is parent and len(delays) < 2:
+            return dict(parent, status="queued")
+        return result
+
+    class MonitoringStarted(Exception):
+        pass
+
+    def observe(api, attempt, observed, run_id, started):
+        assert (attempt, observed, run_id, started) == (a, parent, 5, 123)
+        raise MonitoringStarted
+
+    monkeypatch.setattr(control, "monitor", observe)
+    with pytest.raises(MonitoringStarted):
+        control.reconcile(delayed, path)
+    assert delays == [2, 2]
+    assert json.loads(path.read_text()) == state
+    assert capsys.readouterr().out.count("Run 1 attempt 2 reported queued") == 1
+
+
+@pytest.mark.parametrize("retired", [False, True])
+@pytest.mark.parametrize("empty", ["empty", "missing", "null"])
+def test_dispatch_optional_fields(monkeypatch, retired, empty, capsys):
+    a, _ = fixture(monkeypatch)
+    monkeypatch.setenv("GITHUB_SHA", CHILD)
+    monkeypatch.setenv("WQS_HELD_GPU_CANARY", "")
+    child = 5 if retired else None
+    inputs = a.inputs(child)
+    for key in (["cuda"] if retired else ["child", "cuda"]):
+        if empty == "missing":
+            del inputs[key]
+        elif empty == "null":
+            inputs[key] = None
+    assert lane.parse_dispatch(inputs) == (a, child)
+    log = capsys.readouterr().out
+    assert bool(log) == (empty != "empty")
+    assert a.checkout not in log and a.generation not in log
+
+
+@pytest.mark.parametrize("bad", [
+    {"mode": "retired"}, {"mode": "other"}, {"child": "9"}, {"cuda": "x"},
+    {"extra": ""}, {"parent": 1}, {"generation": None}, {"cuda": False},
+])
+def test_dispatch_rejects_unapproved_inputs(monkeypatch, bad):
+    a, _ = fixture(monkeypatch)
+    monkeypatch.setenv("GITHUB_SHA", CHILD)
+    monkeypatch.setenv("WQS_HELD_GPU_CANARY", "")
+    with pytest.raises(ValueError):
+        lane.parse_dispatch(dict(a.inputs(), **bad))
+
+
+def test_dispatch_never_defaults_a_required_value_or_configured_cuda(monkeypatch):
+    a, _ = fixture(monkeypatch)
+    monkeypatch.setenv("GITHUB_SHA", CHILD)
+    monkeypatch.setenv("WQS_HELD_GPU_CANARY", SHA)
+    for key in a.inputs(5):
+        values = a.inputs(5)
+        del values[key]
+        with pytest.raises(ValueError):
+            lane.parse_dispatch(values)
+
+
+@pytest.mark.parametrize("retired", [False, True])
+def test_wait_for_published_dispatch_title(monkeypatch, retired):
+    attempt, data = fixture(monkeypatch)
+    delays = []
+    monkeypatch.setattr(lane.time, "sleep", delays.append)
+
+    def read(method, path):
+        assert (method, path) == ("GET", "/actions/runs/5")
+        child = data[path]
+        return (dict(child, display_title=attempt.title(retired)) if delays
+                else dict(child, status="queued", display_title="CI"))
+
+    run = lane.child_run(read, attempt, data["/actions/runs/1"], 5, retired)
+    assert run["display_title"] == attempt.title(retired)
+    assert delays == [2]
+
+
+@pytest.mark.parametrize("change", [
+    {"run_attempt": 2}, {"id": 6}, {"actor": {"id": 1}}, {"head_sha": SHA},
+    {"display_title": "ci-image-1-2-wrong"}, {"status": "in_progress"},
+    {"status": "completed"}, {"conclusion": "cancelled"},
+])
+def test_queued_title_does_not_mask_identity_conflicts(monkeypatch, change):
+    attempt, data = fixture(monkeypatch)
+    child = data["/actions/runs/5"]
+    child.update(status="queued", display_title="CI")
+    child.update(change)
+    monkeypatch.setattr(lane.time, "sleep", lambda _: pytest.fail("unexpected retry"))
+    with pytest.raises(ValueError):
+        lane.child_run(fake(data), attempt, data["/actions/runs/1"], 5, True)
+
+
+def test_dispatch_title_never_published(monkeypatch):
+    attempt, data = fixture(monkeypatch)
+    data["/actions/runs/5"].update(status="queued", display_title="CI")
+    delays = []
+    monkeypatch.setattr(lane.time, "sleep", delays.append)
+    with pytest.raises(ValueError, match="Wrong dispatch title"):
+        lane.child_run(fake(data), attempt, data["/actions/runs/1"], 5, True)
+    assert delays == [2, 2, 2]

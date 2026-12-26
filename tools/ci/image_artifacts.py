@@ -20,6 +20,7 @@ from tools.ci.image_dispatch import (
     CONTROLLER,
     RUNS,
     Attempt,
+    active_run,
     api_client,
     child_run,
     final_jobs,
@@ -256,13 +257,10 @@ def verify_junit(xml, worker):
 
 
 def fetch(api, attempt, child, job_id):
-    parent = api("GET", RUNS + str(attempt.parent))
-    require(
-        parent["run_attempt"] == attempt.attempt
-        and parent["status"] == "in_progress"
-        and unique(api, attempt, parent) == child,
-        "Stale producer",
+    parent = active_run(
+        lambda: api("GET", RUNS + str(attempt.parent)), attempt.parent, attempt.attempt,
     )
+    require(unique(api, attempt, parent) == child, "Stale producer")
     run = child_run(api, attempt, parent, child)
     image = final_jobs(api, attempt, run)
     require(
