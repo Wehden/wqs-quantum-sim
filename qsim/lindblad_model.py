@@ -260,7 +260,7 @@ def _carrier_argument_error(frequency, left, duration, phase):
 def _linear_coefficient(times, values):
     """Pinned native order-one interpolation with exact-knot binary lookup.
 
-    QuTiP 5.3.1 normally chooses uniform indexing with an allclose heuristic.
+    QuTiP 5.4.0 normally chooses uniform indexing with an allclose heuristic.
     Restore its checked linear polynomial with dt=0 so observation knots retain
     their declared positions. No callback or alternate interpolator is used.
     """

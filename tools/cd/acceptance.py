@@ -53,7 +53,7 @@ def verify_physics_result(body, summary, artifact, *, name, related):
     metadata=json.loads(str(arrays.pop('metadata_json')))
     engine=body['engine'];operation=body['operation'];solver=body.get('solver')
     precision={'lindblad':'complex128','scqubits':'float64/complex128','josim':'float64'}[engine]
-    version={'lindblad':'5.3.1','scqubits':'4.3.1','josim':'2.7.02a34ee'}[engine]
+    version={'lindblad':'5.4.0','scqubits':'4.3.1','josim':'2.7.02a34ee'}[engine]
     if (any(metadata.get(k)!=v for k,v in {'engine':engine,'operation':operation,'schema_version':1,
             'backend':'cpu','precision':precision,'engine_version':version}.items())
             or any(summary.get(k)!=metadata.get(k) for k in

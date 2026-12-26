@@ -383,7 +383,7 @@ def test_certificate_covers_complete_largest_shape_and_transport(qubit, operatio
     assert charges['parent_child_handoff'] == 2*plan.result.callback_upper_bytes
     assert charges['npz_serialization_buffers'] == 4*plan.result.npz_upper_bytes
     assert plan.peak_bytes == sum(charges.values()) < 2*1024**3
-    assert plan.coefficient_plan['certificate'] == '567e0f04a53d83fd252f70e23568519cf08ca7c455c720b1b14065f0d6e167d0'
+    assert plan.coefficient_plan['certificate'] == 'a25644f999adb6855ccb985c034c5a692e551537f57064cfb4e51989f9876f2f'
 
 
 def test_certificate_digest_binds_policy_versions_sources_and_workspace():
@@ -393,7 +393,7 @@ def test_certificate_digest_binds_policy_versions_sources_and_workspace():
     encoded = json.dumps(manifest, sort_keys=True, separators=(',', ':')).encode()
     assert hashlib.sha256(encoded).hexdigest() == _CPU_CERTIFICATE['digest']
     assert _CPU_CERTIFICATE['versions'] == {
-        'numpy': '2.5.5', 'scipy': '1.18.1', 'scqubits': '4.3.1', 'qutip': '5.3.1'}
+        'numpy': '2.5.5', 'scipy': '1.18.1', 'scqubits': '4.3.1', 'qutip': '5.4.0'}
     assert all('/' in name and len(item['sha256']) == 64 and item['size'] > 0
                for group in ('source_hashes', 'native_hashes')
                for name, item in _CPU_CERTIFICATE[group].items())

@@ -40,6 +40,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends openssh-server 
 WORKDIR /opt/qsim
 COPY pyproject.toml uv.lock ./
 RUN UV_PROJECT_ENVIRONMENT=/opt/qsim-venv uv sync --frozen --no-dev --extra worker
+# The 5.4.0 Linux wheel omits LICENSE.txt. Ship the locked source notice in both workers.
+COPY vendor/qutip/5.4.0/LICENSE.txt /usr/share/doc/qutip/5.4.0/LICENSE.txt
 COPY qsim/__init__.py qsim/worker.py qsim/qasm_adapter.py qsim/aer_adapter.py /opt/qsim/qsim/
 COPY qsim/physics_results.py qsim/lindblad_models.py qsim/lindblad_model.py qsim/lindblad_adapter.py \
      qsim/scqubits_models.py qsim/scqubits_adapter.py qsim/josim_models.py \

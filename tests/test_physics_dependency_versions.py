@@ -11,9 +11,9 @@ from packaging.markers import Marker
 from packaging.requirements import Requirement
 
 
-PHYSICS_PINS = {'qutip': '5.3.1', 'scqubits': '4.3.1', 'scipy': '1.18.1'}
-EXISTING_PINS = {'numpy': '2.5.5', 'clifft': '0.13.0', 'qsimcirq': '0.22.1',
-                 'cirq-core': '1.7.0', 'qiskit': '2.6.2', 'qiskit-aer': '0.18.4',
+PHYSICS_PINS = {'qutip': '5.4.0', 'scqubits': '4.3.1', 'scipy': '1.18.1'}
+EXISTING_PINS = {'numpy': '2.5.5', 'clifft': '0.15.0', 'qsimcirq': '0.22.1',
+                 'cirq-core': '1.7.0', 'qiskit': '2.6.3', 'qiskit-aer': '0.18.4',
                  'qiskit-qasm3-import': '0.6.0'}
 
 

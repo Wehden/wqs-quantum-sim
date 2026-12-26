@@ -222,7 +222,13 @@ explicitly instead of claiming ancestry that does not exist.
 
 ## Test concurrency and rollout
 
-`tools/ci/check.sh` runs pytest in two processes with `--dist=loadfile`, so
+`tools/ci/check.sh` checks both the root and API locks before installing
+dependencies. After changing root dependencies, run `uv lock` and
+`uv lock --project deploy/api` using the CI version of uv. Verify the worker
+pins, native source and binary identities, and public capability versions
+against the installed packages.
+
+The script runs pytest in two processes with `--dist=loadfile`, so
 all tests in a module stay together. Numerical-library threads remain one.
 `--max-worker-restart=0` makes worker crashes fail without retry. Set
 `WQS_TEST_WORKERS=1` for the serial baseline; only 1 and 2 are accepted.

@@ -2,6 +2,37 @@
 
 TASK-007 prepares the dependency environment only. No physics route, capability, runtime adapter, GPU profile or deployment is enabled. Source baseline: `c761a0eac8874ead2360112c26e2188c81e6d482`, plus this task's manifest, lock and tests. Evidence date: 2026-10-26.
 
+## December 25 dependency requalification
+
+The following update supersedes the affected runtime pins in the original
+discovery record below. Root and API locks were resolved with uv 0.11.6.
+Linux-only worker markers remain explicit. Clifft 0.15.0, Qiskit 2.6.3 and
+QuTiP 5.4.0 must agree with the advertised versions and acceptance verifier.
+The scqubits native and export certificates now bind the new QuTiP version.
+
+The QuTiP 5.4.0 Linux wheel declares BSD-3-Clause but omits the license
+text. Both worker images ship [the original notice](../../../vendor/qutip/5.4.0/LICENSE.txt)
+from `qutip-5.4.0/LICENSE.txt` in the source archive pinned by `uv.lock`.
+The ordinary suite checks the archive and notice hashes. The image proof reads
+`/usr/share/doc/qutip/<installed-version>/LICENSE.txt` and requires the same
+notice hash. The other packages retain their wheel notices.
+
+QuTiP 5.4 routes Vern7 derivatives through `integrator/_rhs.pyx`. The bound
+`QobjEvo.matmul_data` path uses the supplied output buffer. The tableau,
+initialization calls, ten stages, six dense-output stages and failed-advance
+accounting in [G1-05](../decisions.md#g1-05-source-pinned-native-work-accounting) are unchanged. The runtime manifest
+pins both the new wrapper source and the native extension. The exhaustion
+test uses the bound method and still requires the failed advance to be charged.
+
+On Linux CPython 3.12 the previous and candidate workers ran the same
+synthetic two-level driven SE and damped ME evolution, 64 seeded MC
+trajectories, SE and damped ME propagators, and four-level spectrum and
+steady-state fixtures. Across 18 arrays the maximum absolute difference
+was below `7.3e-14`. These are local numerical comparisons. Deployment
+still requires the exact image and the protected 21-case CPU matrix.
+The SkyPilot 0.15.0 client option check is offline. A live controller
+round trip belongs to managed release acceptance.
+
 ## Pins and platform boundary
 
 The API gains only cross-platform `numpy==2.5.4`. The worker gains QuTiP `5.3.1`, scqubits `4.3.1` and an explicit SciPy `1.18.1` requirement, each conditional on `sys_platform == 'linux'`. NumPy and SciPy were already present at these exact versions in the existing combined worker lock. All existing direct and transitive package versions remain unchanged.
