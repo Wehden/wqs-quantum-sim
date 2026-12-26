@@ -11,7 +11,7 @@ if TYPE_CHECKING:
 
 # Frozen Linux CPython 3.12 x86_64 implementation; workers verify every file.
 _CPU_CERTIFICATE = {'algorithm': 'scipy-dsyevr-zheevr-subset',
- 'digest': '567e0f04a53d83fd252f70e23568519cf08ca7c455c720b1b14065f0d6e167d0',
+ 'digest': 'a25644f999adb6855ccb985c034c5a692e551537f57064cfb4e51989f9876f2f',
  'lapack_workspace': {'dsyevr': [33, 10], 'zheevr': [33, 24, 10]},
  'native_hashes': {'numpy.libs/libscipy_openblas64_-4b78795a.so': {'sha256': 'ad494a874a8241624183202c0313c67605d648c3b3d6807d899bd6b350347472',
                                                                    'size': 23848649},
@@ -50,11 +50,11 @@ _CPU_CERTIFICATE = {'algorithm': 'scipy-dsyevr-zheevr-subset',
                                                    'size': 47458},
                    'scqubits/core/transmon.py': {'sha256': '5e6ecc5e9230734cb6a68c3b4edb67c8dcb76dd41e4b6e8957020c1459bbe30c',
                                                  'size': 32375}},
- 'versions': {'numpy': '2.5.5', 'qutip': '5.3.1', 'scipy': '1.18.1', 'scqubits': '4.3.1'}}
+ 'versions': {'numpy': '2.5.5', 'qutip': '5.4.0', 'scipy': '1.18.1', 'scqubits': '4.3.1'}}
 
 
 _EXPORT_CERTIFICATE = {'revision': 'scqubits-export-shared-eigensystem-v1',
- 'native_certificate': '567e0f04a53d83fd252f70e23568519cf08ca7c455c720b1b14065f0d6e167d0',
+ 'native_certificate': 'a25644f999adb6855ccb985c034c5a692e551537f57064cfb4e51989f9876f2f',
  'adapter_sha256': '05ad5fc4f87e804fe24fb3e12e2076006fadd359486f904cd727454c8f19b8a9',
  'representation': {'python': 'CPython 3.12',
                     'pointer_bytes': 8,
@@ -65,7 +65,7 @@ _EXPORT_CERTIFICATE = {'revision': 'scqubits-export-shared-eigensystem-v1',
  'energy_arrays': 'shifted result plus angle vector and real diagonal before complex conversion',
  'operator_workspace': 'one sequential constructor/validation/transform; all numeric and JSON '
                        'results retained',
- 'digest': '360187da4a6810636bdc01777d73baff6971deccddf681a516ffdb5e1128211b'}
+ 'digest': '242befc82500a116bdd573e4b5efcd622b868d5def8e1fa0e12d0d5b2b3087dd'}
 
 
 def _finite(value):

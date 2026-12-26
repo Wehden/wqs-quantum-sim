@@ -398,6 +398,30 @@ def managed_cli():
     return controller.ManagedCLI('https://sky.example.invalid', 'default', '16b12ac3', 'test-wqs')
 
 
+def test_installed_managed_jobs_cli_contract(monkeypatch, managed_cli):
+    """Check the controller's actual argv against SkyPilot without invoking a job."""
+    from sky.client.cli.command import cli
+
+    calls = []
+
+    def check(args, **kwargs):
+        action = args[2]
+        command = cli.commands['jobs'].commands[action]
+        options = {name: p for p in command.params for name in p.opts + p.secondary_opts}
+        assert all(arg in options for arg in args[3:] if arg.startswith('--'))
+        if '--output' in args:
+            assert args[args.index('--output') + 1] in options['--output'].type.choices
+        calls.append(action)
+        return SimpleNamespace(stdout='{"job_ids":[71]}' if action == 'launch' else '[]')
+
+    monkeypatch.setattr(controller.subprocess, 'run', check)
+    assert managed_cli.submit('wqs-' + 'a'*24, 'run: true', token='test-only') == 71
+    assert managed_cli.queue() == []
+    managed_cli.logs(71)
+    managed_cli.cancel(71)
+    assert calls == ['launch', 'queue', 'logs', 'cancel']
+
+
 def managed_tick(cli, *, new=True):
     """Run both background operations to completion for deterministic assertions."""
     dispatcher = controller.ManagedDispatcher(cli)

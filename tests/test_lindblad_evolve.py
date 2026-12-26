@@ -168,7 +168,7 @@ def test_invalid_native_state_is_refused_without_repair():
 def test_real_native_exhaustion_keeps_failed_advance_charge():
     from qutip.solver.integrator import IntegratorException
     work = dict(set_state_calls=0, integrate_calls=0, mcstep_calls=0)
-    integrator = adapter._AccountedVern7(qt.QobjEvo(-1j*100*qt.sigmax()),
+    integrator = adapter._AccountedVern7(qt.QobjEvo(-1j*100*qt.sigmax()).matmul_data,
         {'atol': 1e-10, 'rtol': 1e-9, 'nsteps': 1, 'max_step': .001})
     integrator._ledger = work
     integrator.set_state(0., qt.basis(2, 0).data)

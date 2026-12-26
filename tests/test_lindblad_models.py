@@ -640,6 +640,9 @@ def test_native_provenance_is_frozen_and_copied_per_plan():
     from pathlib import Path
     import hashlib
     first = LindbladRequest(**payload()).admission_plan()
+    paths = {item['path'] for item in first.coefficient_plan['runtime_files']}
+    assert 'qutip/solver/integrator/_rhs.pyx' in paths
+    assert 'qutip/solver/integrator/_rhs.cpython-312-x86_64-linux-gnu.so' in paths
     for item in first.coefficient_plan['runtime_files']:
         assert hashlib.sha256(Path(distribution(item['distribution']).locate_file(item['path'])).read_bytes()).hexdigest() == item['sha256']
     first.coefficient_plan['runtime_files'][0]['sha256'] = 'tampered'
