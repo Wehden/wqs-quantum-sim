@@ -165,6 +165,12 @@ clean guest before executing the candidate. The hosted controller checks
 retirement against the original runner ID. See **CI result and path** for
 the selected lane, skipped work and job identities.
 
+If Actions temporarily reports the same run and attempt as queued, the
+controller can wait up to ten two-second intervals for an active status.
+It logs the queued readback and keeps the original assignment deadline.
+A changed identity, terminal result or unresolved state fails validation.
+The readback never submits a second dispatch.
+
 For a PR comparison, record the parent run and attempt, the PR head, and the
 checkout's ordered merge parents and tree. A later main change can leave
 the PR head and workflow approval unchanged while changing the Docker build

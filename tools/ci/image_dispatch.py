@@ -206,8 +206,29 @@ def approval(api, checkout, head):
         )
 
 
+def active_run(read, run_id, attempt):
+    """Wait only for a queued aggregate to catch up. Never repeat a dispatch."""
+    deadline = time.monotonic() + 20
+    for poll in range(11):
+        run = read()
+        require(run["id"] == run_id and run["run_attempt"] == attempt, "Run identity changed")
+        status = run["status"]
+        require(run.get("conclusion") is None, "Run already concluded")
+        if status == "in_progress":
+            return run
+        require(status == "queued", f"Inactive run {run_id}: {status!r}")
+        if poll == 0:
+            print(f"Run {run_id} attempt {attempt} reported queued. Rechecking the same run.", flush=True)
+        if poll == 10 or time.monotonic() + 2 > deadline:
+            raise ValueError(f"Run {run_id} attempt {attempt} remained queued")
+        time.sleep(2)
+
+
 def controller(api, attempt, receipt=False):
-    parent = validate_parent(api, attempt.parent, attempt.attempt, attempt.checkout)
+    parent = active_run(
+        lambda: validate_parent(api, attempt.parent, attempt.attempt, attempt.checkout),
+        attempt.parent, attempt.attempt,
+    )
     require(
         parent["id"] == attempt.parent
         and parent["repository"]["id"] == REPO_ID
@@ -301,7 +322,7 @@ def final_jobs(api, attempt, run, retired=False):
 
 def authorize(api, attempt, run_id, child=None):
     parent = controller(api, attempt, receipt=bool(child))
-    run = child_run(api, attempt, parent, run_id, bool(child))
+    run = active_run(lambda: child_run(api, attempt, parent, run_id, bool(child)), run_id, 1)
     require(
         run["status"] == "in_progress" and unique(api, attempt, parent, bool(child)) == run_id,
         "Invalid or replayed child",
