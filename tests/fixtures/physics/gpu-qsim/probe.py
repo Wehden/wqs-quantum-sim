@@ -1156,6 +1156,39 @@ def paired_speedup_summary(cpu_times, cuda_times, *, resamples=10000, seed=184):
         saved_seconds_ci95=ci_saved,
         meets_speed_criterion=bool(speedup >= 1.5 and saved_med >= 0.5 and cuda_p90 <= cpu_p90),
         ci_low_clears_1_5x=bool(ci_ratio[0] >= 1.5),
+        ci_low_clears_0_5s=bool(ci_saved[0] >= 0.5),
+        qualified=bool(
+            speedup >= 1.5 and saved_med >= 0.5 and cuda_p90 <= cpu_p90
+            and ci_ratio[0] >= 1.5 and ci_saved[0] >= 0.5
+        ),
+    )
+
+
+def _valid_wide_kernel_trace(trace):
+    """Return True when a wide CUDA replay recorded complete, non-empty CUPTI kernel proof."""
+    if not isinstance(trace, dict):
+        return False
+    if (trace.get('kind') != 'CUPTI_CONCURRENT_KERNEL'
+            or trace.get('status') != 'observed'
+            or trace.get('dropped_records') != 0):
+        return False
+    count = trace.get('kernel_count')
+    if type(count) is not int or count <= 0:
+        return False
+    kernels = trace.get('sample_kernels')
+    if not isinstance(kernels, list) or not kernels:
+        return False
+    context_id = trace.get('context_id')
+    if context_id is not None and (type(context_id) is not int or context_id <= 0):
+        return False
+    return all(
+        isinstance(k, dict)
+        and k.get('device') == 0
+        and (context_id is None or k.get('context') == context_id)
+        and isinstance(k.get('name'), str) and bool(k['name'])
+        and type(k.get('start')) is int and type(k.get('end')) is int
+        and 0 < k['start'] < k['end']
+        for k in kernels
     )
 
 
@@ -1245,6 +1278,9 @@ def wide_invoke(args, request, directory, arm, case_id, trial, *, replay=False):
                 return None, record
             if proof.get('native_module') != CUDA_MODULE or not proof.get('synchronized'):
                 record['status'] = 'native_backend'
+                return None, record
+            if replay and not _valid_wide_kernel_trace(proof.get('kernel_trace')):
+                record['status'] = 'missing_device_proof'
                 return None, record
         if arm == 'cpu' and proof.get('native_module') not in CPU_MODULES:
             record['status'] = 'native_backend'
@@ -1415,15 +1451,23 @@ def run_wide(args):
                 **({'cuda': max(cuda_rss, default=None)} if use_gpu else {}),
             ),
         )
+        replay_ok = True
         if use_gpu:
             cell['peak_vram_bytes'] = dict(
                 cupti_allocation_peak=max(vram_peaks, default=None),
                 nvml_sampled_peak=max(nvml_peaks, default=None),
             )
+            replay_trace = (replay_record or {}).get('proof', {}).get('kernel_trace')
+            replay_ok = (
+                replay_record is not None
+                and replay_record.get('status') == 'passed'
+                and _valid_wide_kernel_trace(replay_trace)
+            )
             if replay_record is not None:
                 cell['replay'] = dict(
                     status=replay_record.get('status'),
-                    kernel_trace=replay_record.get('proof', {}).get('kernel_trace'),
+                    passed=replay_ok,
+                    kernel_trace=replay_trace,
                 )
         if cpu_times:
             sorted_cpu = sorted(cpu_times)
@@ -1442,7 +1486,7 @@ def run_wide(args):
         if use_gpu and len(cpu_times) == args.trials and len(cuda_times) == args.trials:
             cell['speedup'] = paired_speedup_summary(cpu_times, cuda_times)
 
-        cell_ok = valid_pairs == args.trials
+        cell_ok = valid_pairs == args.trials and replay_ok
         if operation == 'sample' and cpu_samples:
             sampling_check = verify_wide_sampling(
                 cpu_samples, cuda_samples if use_gpu else None, width, kind,
@@ -1466,8 +1510,18 @@ def run_wide(args):
             cell['disposition'] = 'cpu_only_verified'
         else:
             cell['status'] = 'passed'
-            meets = cell.get('speedup', {}).get('meets_speed_criterion', False)
-            cell['disposition'] = 'promote_candidate' if meets else 'keep_cpu'
+            speedup = cell.get('speedup', {})
+            meets = speedup.get('meets_speed_criterion', False)
+            ci_ok = (
+                speedup.get('ci_low_clears_1_5x', False)
+                and speedup.get('ci_low_clears_0_5s', False)
+            )
+            if meets and ci_ok:
+                cell['disposition'] = 'promote_candidate'
+            elif meets:
+                cell['disposition'] = 'unqualified_uncertain'
+            else:
+                cell['disposition'] = 'keep_cpu'
 
         summary['cases'][str(case_id)] = cell
         emit('cell', **cell)
