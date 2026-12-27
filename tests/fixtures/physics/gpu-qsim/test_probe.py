@@ -302,3 +302,139 @@ sys.exit(1)
         assert attempt['worker_failure'] == 'execution_failed'
         assert attempt['proof']['diagnostic_phase'] == phase
         assert 'private exception text' not in json.dumps(attempt)
+
+
+def test_wide_request_generation_and_scoped_width_guard():
+    from qsim import qasm_adapter
+
+    req6, idx6 = probe.wide_request_for(6, 0)
+    assert req6['input_format'] == 'qasm2' and req6['operation'] == 'basis_probabilities'
+    assert req6['bit_order'] == 'big' and len(req6['bitstrings']) == 64 and len(set(idx6)) == 64
+    assert idx6[:3] == [0, (1 << 28) - 1, (1 << 27) | (1 << 24)]
+    assert [int(b, 2) for b in req6['bitstrings']] == idx6
+
+    req7, idx7 = probe.wide_request_for(7, 0)
+    assert req7['input_format'] == 'qasm3' and req7['operation'] == 'basis_probabilities'
+    assert req7['bit_order'] == 'little' and len(req7['bitstrings']) == 64 and len(set(idx7)) == 64
+    assert idx7[:3] == [0, (1 << 30) - 1, (1 << 29) | (1 << 26)]
+    assert [int(b[::-1], 2) for b in req7['bitstrings']] == idx7
+
+    req10, idx10 = probe.wide_request_for(10, 0)
+    assert req10['input_format'] == 'qasm2' and req10['operation'] == 'sample'
+    assert req10['shots'] == 4096 and idx10 is None
+
+    # Production qasm_adapter still rejects >26q; private _wide_preflight permits up to 30q and rejects 31q.
+    with pytest.raises(ValueError, match='resource_limit'):
+        qasm_adapter._preflight(req6['circuit'], 1)
+    assert probe._wide_preflight(req6['circuit'], 1) == (28, 0)
+    assert probe._wide_preflight(req7['circuit'], 1) == (30, 0)
+    assert probe._wide_preflight(req10['circuit'], 4096) == (28, 28)
+    with pytest.raises(ValueError, match='resource_limit'):
+        probe._wide_preflight('OPENQASM 2.0; include "qelib1.inc"; qreg q[31];', 1)
+
+
+def test_verify_wide_probabilities_pass_and_fail():
+    bits = np.array(['00000000', '11111111', '10010000'])
+    amps = np.array([0.0 + 0.0j, 0.0 + 0.0j, 1.0 + 0.0j], dtype=np.complex128)
+    probs = np.abs(amps) ** 2
+    cpu = {'bitstrings': bits, 'amplitudes': amps, 'probabilities': probs}
+
+    near = {
+        'bitstrings': bits,
+        'amplitudes': amps + np.array([1e-6, 0.0, -1e-4]),
+        'probabilities': probs + np.array([1e-6, 0.0, -1.5e-4]),
+    }
+    passed_random = probe.verify_wide_probabilities(cpu, near, 8, 'random')
+    assert passed_random['passed'] and passed_random['amp_ok'] and passed_random['prob_ok']
+    assert probe.verify_wide_probabilities(cpu, near, 8, 'control')['reason'] == 'control_probability'
+
+    near_ctrl = {
+        'bitstrings': bits,
+        'amplitudes': amps + np.array([1e-6, 0.0, -1e-6]),
+        'probabilities': probs + np.array([1e-6, 0.0, -1e-6]),
+    }
+    passed_ctrl = probe.verify_wide_probabilities(cpu, near_ctrl, 8, 'control')
+    assert passed_ctrl['passed'] and passed_ctrl['control_ok']
+
+    bad_amp = {'bitstrings': bits, 'amplitudes': amps + 5e-4, 'probabilities': probs}
+    failed_amp = probe.verify_wide_probabilities(cpu, bad_amp, 8, 'random')
+    assert not failed_amp['passed'] and failed_amp['reason'] == 'amplitude_tolerance'
+
+    bad_prob = {'bitstrings': bits, 'amplitudes': amps, 'probabilities': probs + 5e-4}
+    failed_prob = probe.verify_wide_probabilities(cpu, bad_prob, 8, 'random')
+    assert not failed_prob['passed'] and failed_prob['reason'] == 'probability_tolerance'
+
+    bad_bits = {'bitstrings': bits[::-1], 'amplitudes': amps, 'probabilities': probs}
+    assert probe.verify_wide_probabilities(cpu, bad_bits, 8, 'random')['reason'] == 'bitstring_mismatch'
+
+
+def test_verify_wide_sampling_hoeffding_28q():
+    rng = np.random.default_rng(42)
+    cpu = [rng.integers(0, 2, size=(4096, 28), dtype=np.uint8) for _ in range(5)]
+    cuda = [rng.integers(0, 2, size=(4096, 28), dtype=np.uint8) for _ in range(5)]
+    ok = probe.verify_wide_sampling(cpu, cuda, 28, 'random')
+    assert ok['passed']
+    assert ok['metric_count'] == 55
+    assert ok['shots_per_arm'] == {'cpu': 20480, 'cuda': 20480}
+    assert ok['radius'] == pytest.approx(0.0312517, abs=1e-4)
+
+    biased = [np.ones((4096, 28), dtype=np.uint8) for _ in range(5)]
+    bad = probe.verify_wide_sampling(cpu, biased, 28, 'random')
+    assert not bad['passed'] and bad['reason'] == 'distribution_failure'
+
+    bad_dtype = [arr.astype(np.int8) for arr in cpu]
+    assert probe.verify_wide_sampling(bad_dtype, cuda, 28, 'random')['reason'] == 'invalid_sample_array'
+
+
+def test_paired_speedup_summary_bootstrap_and_criteria():
+    fast = probe.paired_speedup_summary([20.0, 21.0, 20.5, 22.0, 20.2], [5.0, 5.1, 5.2, 5.3, 5.0])
+    assert fast['median_speedup'] == pytest.approx(20.5 / 5.1)
+    assert fast['meets_speed_criterion'] and fast['ci_low_clears_1_5x']
+    assert fast['speedup_ci95'][0] <= fast['median_speedup'] <= fast['speedup_ci95'][1]
+
+    slow = probe.paired_speedup_summary([6.0, 6.1, 6.2, 6.3, 6.4], [5.8, 5.9, 6.0, 6.1, 6.2])
+    assert not slow['meets_speed_criterion']
+
+
+def test_wide_child_cuda_does_not_set_rlimit_as(tmp_path, monkeypatch, capsys):
+    (tmp_path / 'request.json').write_text('{}')
+    configure = Mock()
+    monkeypatch.setattr(probe.resource, 'setrlimit', configure)
+    monkeypatch.setattr(probe.resource, 'getrlimit', Mock(side_effect=lambda limit: {
+        probe.resource.RLIMIT_AS: (probe.resource.RLIM_INFINITY,) * 2,
+        probe.resource.RLIMIT_FSIZE: (probe.MAX_FILE,) * 2,
+    }.get(limit, (0, 0))))
+    monkeypatch.setattr(probe, 'cuda_memory_snapshot', Mock(return_value={'status': 'observed', 'free_bytes': 1}))
+    monkeypatch.setattr(probe, '_init_wide_cuda', Mock(side_effect=ValueError('unsupported_runtime')))
+
+    probe.wide_child(SimpleNamespace(
+        wide_child='cuda', child_dir=tmp_path, case_id=6, trial=0,
+        cpu_threads=8, replay=False, vram_lib=None,
+    ))
+    assert configure.call_args_list == [
+        ((probe.resource.RLIMIT_FSIZE, (probe.MAX_FILE,) * 2),),
+        ((probe.resource.RLIMIT_CORE, (0, 0)),),
+    ]
+    proof = json.loads(capsys.readouterr().out)
+    assert proof['address_limit_bytes'] is None
+    assert proof['failure'] == 'unsupported_runtime'
+
+
+def test_run_wide_cpu_only_smoke_controls(tmp_path):
+    receipt = tmp_path / 'wide-smoke'
+    args = probe.build_parser().parse_args([
+        '--wide', '--wide-cases', '0,2', '--trials', '1', '--cpu-threads', '2',
+        '--cpu-only', '--timeout', '60', '--receipt', str(receipt),
+    ])
+    assert probe.run_wide(args) == 0
+    summary = json.loads((receipt / 'summary.json').read_text())
+    assert summary['status'] == 'passed'
+    assert summary['cases']['0']['status'] == 'passed'
+    assert summary['cases']['0']['disposition'] == 'cpu_only_verified'
+    assert summary['cases']['2']['status'] == 'passed'
+    assert summary['cases']['2']['sampling_verification']['passed']
+    events = [json.loads(line) for line in (receipt / 'receipt.jsonl').read_text().splitlines()]
+    attempts = {e['case']: e for e in events if e['kind'] == 'attempt'}
+    assert attempts[0]['proof']['options'] == {'f': 4, 't': 2, 'g': False, 'gmode': 0}
+    assert attempts[2]['proof']['options'] == {'f': 2, 't': 2, 'g': False, 'gmode': 0}
+

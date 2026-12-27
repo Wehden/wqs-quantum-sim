@@ -1,6 +1,6 @@
 # GPU discovery results
 
-**Status:** A100 screening and targeted confirmation recorded on 2026-11-22, with internal RTX 3060 confirmation on 2026-11-25 and two matched-depth screens on 2026-11-26. The A100 comparison used source baseline `cb3e557459421e6b4f33e5b412b50719609ac55b`.
+**Status:** Discovery closed on 2026-12-26. Initial A100 screening and targeted confirmation were recorded on 2026-11-22 (source baseline `cb3e557459421e6b4f33e5b412b50719609ac55b`), followed by internal RTX 3060 confirmation on 2026-11-25, matched-depth and 4K scqubits screens on 2026-11-26, exact-image and API screens on 2026-11-27, sampling screens/confirmations on 2026-12-01 through 2026-12-12, and the final 28-qubit, 30-qubit, and 8K wrap-up screens on 2026-12-26. See [Final discovery disposition](#final-discovery-disposition) for the closing per-cell decisions.
 
 The [December 9 sampling screen](#managed-jobs-sampling-screen-december-9)
 found a CUDA speedup on the 26-qubit case. It is the first candidate for
@@ -558,3 +558,173 @@ CPU remains the default for both tested sampling sizes. The RTX 3060
 screen's five 26-qubit pairs justified confirmation. On the RTX 5060 Ti,
 both matched sizes fell below the 1.5× speedup threshold. These data
 qualify neither size for GPU-default routing.
+
+## Internal 28-qubit qsim screen, December 26
+
+Preflight checked the placement policy (falling back per policy to the
+repository catalog snapshot when the live dashboard endpoint returned HTTP 403)
+and live Kubernetes GPU availability, confirming Ollama-reserved V100 slots
+were excluded and zero owned discovery allocations were active. Internal
+Managed Job 492 requested eight vCPUs, 16 GB of host RAM and one GPU from the
+compatible internal set (`RTX 5060 Ti`, `RTX 5080`, `RTX 3060`) using the
+digest-pinned CUDA worker image
+(`sha256:c1c09b4556a7581a059ca5e4c8615008376d3c4f82796ddcfa1dbfe5656b6a03`,
+Python 3.12.14, `qsimcirq 0.22.1`, `cirq-core 1.7.0`, `numpy 2.5.5`, plus
+CUPTI `12.9.79`, `cupti-python 12.8.0` and `cuda-bindings 12.8.0`). SkyPilot
+assigned an `NVIDIA GeForce RTX 5060 Ti` (16,311 MiB physical VRAM,
+15,767 MiB free at startup, compute capability 12.0, driver 580.196.07) on an
+AMD Ryzen 7 5700G host with a 16,000,000,000-byte container memory limit.
+
+Both 28-qubit depth-60 OpenQASM 2 cells ran five paired fresh-child trials
+comparing eight-thread `qsimcirq.qsim_avx2`
+(`94e9633d947e450355b7003c777e6a48bf015d4c39e0bab810b9fdf78a671489`) against
+one-thread `qsimcirq.qsim_cuda`
+(`0493b4c829ccb715f90a7a86912110f7da0d648b3bfcdd9ee37db8194176988d`) with a
+240-second per-trial limit. Separate CUPTI replay trials captured kernel
+execution outside the timed window.
+
+| Case and operation | Verified pairs | CPU8 median / p90 | CUDA median / p90 | Speedup (95% paired bootstrap CI) | CUPTI replay kernels | NVML peak VRAM |
+| --- | ---: | ---: | ---: | --- | ---: | ---: |
+| `#6`: QASM2 28q depth-60 selected probabilities (64 bitstrings, `f=4`) | 5 / 5 | 57.27 / 59.21 s | 5.56 / 5.65 s | 10.31× (10.20–10.78×) | 300 (0 dropped, 3.372 s) | 2,264 MiB |
+| `#10`: QASM2 28q depth-60 terminal sampling (4,096 shots, `f=2`) | 5 / 5 | 135.28 / 135.73 s | 50.00 / 50.12 s | 2.71× (2.69–2.71×) | 813 (0 dropped, 47.923 s) | 2,264 MiB |
+
+All numerical and device-execution checks passed:
+
+- **Case `#6`:** Native solve medians were 55.56 s (CPU8) versus 3.54 s (CUDA),
+  saving 51.72 s at the fresh-child median (95% CI 50.68–53.65 s). Across all
+  five pairs, maximum absolute amplitude error was `1.92 × 10⁻¹⁰` and maximum
+  absolute probability error was `2.66 × 10⁻¹⁴`, well within the
+  `2e-6 + 2e-4 × |reference|` tolerance. Peak host RSS was 312 MiB on CUDA
+  versus 2,247 MiB on CPU8.
+- **Case `#10`:** Native solve medians were 133.47 s (CPU8) versus 48.11 s
+  (CUDA), saving 85.28 s at the fresh-child median (95% CI 84.84–85.73 s).
+  Across 20,480 pooled shots per arm and 55 predeclared observables, the
+  maximum absolute difference was `0.00088` (0.088 percentage points), the
+  Bonferroni 99% simultaneous radius was `0.03125` (3.12 percentage points),
+  and the simultaneous upper bound was `0.03213` (3.21 percentage points,
+  within the `0.05` / 5-percentage-point acceptance bound). Peak host RSS was
+  313 MiB on CUDA versus 2,247 MiB on CPU8.
+- **VRAM telemetry scope:** `wqs_vram.so` was absent in the pinned cluster
+  image (`library_not_found`), so per-process `CUPTI_MEMORY2` allocation
+  tracing was unavailable on Job 492. Device-level NVML polling captured the
+  2,264 MiB peak across all timed trials (2,276 MiB during CUPTI replay),
+  about 13.9% of the 16,311 MiB device VRAM.
+
+Managed Job 492 finished `SUCCEEDED` with zero recoveries (`23m 1s` queue total
+duration, `22m 4s` job duration, 1,406.40 s controller elapsed) and $0 cloud
+spend. Post-run SkyPilot and Kubernetes checks confirmed zero remaining owned
+pods. Both 28-qubit cells exceed WQS's current 26-qubit production width
+ceiling (`GPU-007`); they remain screening candidates only and require a
+separate reviewed >26-qubit admission, memory-budget, process-VRAM-traced
+20-pair confirmation and exact-image acceptance design if ever promoted.
+
+## Runpod A100-80GB 30-qubit qsim and 8K scqubits screen, December 26
+
+Preflight re-verified Runpod `1x_A100-80GB_SECURE` pricing at $1.79/hour across
+all 14 regions (within the $2.50/hour ceiling), confirmed zero active owned GPU
+jobs and passed a clean SkyPilot dry run. The Runpod bundle used the pinned
+public base image
+(`sha256:ffe1c3b1ec997f7eaaef8561c2a701792c79ece19754d528222a14ee25d24cb0`), an
+SM-8.0 `qsimcirq 0.22.1` wheel (SHA-256
+`f15ea22661d75c1e82e04d50966b098477bdb4fd490e876a0c0f2266f4b72a81`, with
+`cuobjdump` confirming an embedded `sm_80` cubin), `wqs_vram.so`
+(`1fc3750faeea3c774d2d3d03d7b30cf0177f3b57e9ae0fcd00ca1b0adcd7dc7e`), and
+separate Python 3.12.13 virtual environments for `qsim` (`qsimcirq 0.22.1`,
+`cirq-core 1.7.0`, `numpy 2.5.5`, CUPTI `12.9.79`) and `scqubits`
+(`scqubits 4.3.1`, `scipy 1.18.1`, `cupy-cuda12x 14.3.0`, `numpy 2.5.5`).
+
+Attempt 1 (Managed Job 493) fell back from AU to Canada after an AU capacity
+miss and launched one Secure A100 80GB PCIe (driver 595.112.13). Setup
+succeeded, then the launcher script exited early without running timed trials
+because `awk` formatted the host's ~1 TB `MemTotal` in scientific notation,
+breaking integer host-RAM parsing. SkyPilot tore down the allocation cleanly
+(150.36 s controller elapsed, $0.07 quote-based compute).
+
+After fixing the host-RAM calculation, Attempt 2 (Managed Job 494) acquired one
+Secure A100 80GB PCIe in Canada (81,920 MiB VRAM, 81,153 MiB free at startup,
+compute capability 8.0, driver 595.112.07, AMD EPYC 7763 host, 108 GiB
+container memory limit) and executed both lanes sequentially under a 90-minute
+job ceiling.
+
+### Lane 1: 30-qubit qsim selected probabilities (Case `#7`)
+
+Case `#7` (OpenQASM 3, 30 qubits, depth 60, 64 selected bitstrings, `f=4`) ran
+five paired fresh-child trials with a 300-second per-trial limit comparing
+eight-thread `qsimcirq.qsim_avx2` against one-thread SM-8.0
+`qsimcirq.qsim_cuda`
+(`29d2df0d9efbdffa4e4feb3680a48b01ede1032a37da3499cb2969d5cd820406`).
+
+- **Correctness and pairing:** 5 / 5 pairs passed with maximum absolute
+  amplitude error `1.19 × 10⁻¹⁰` and maximum absolute probability error
+  `6.83 × 10⁻¹⁵`.
+- **Latency:** CPU8 median / p90 was `154.94 / 170.89 s` (solve median
+  `152.63 s`) versus CUDA median / p90 `6.39 / 6.46 s` (solve median `4.00 s`).
+  Median speedup was **24.26×** (95% paired bootstrap CI `22.76–26.46×`), saving
+  `148.55 s` at the median (95% CI `138.43–164.43 s`).
+- **Kernel and memory proof:** The separate CUPTI replay recorded 331 `qsim`
+  gate kernels with 0 dropped records and 3.755 s aggregate kernel duration.
+  `wqs_vram.so` (`CUPTI_MEMORY2`) succeeded on all 5 / 5 timed trials with 0
+  dropped records, measuring an exact process allocation peak of
+  **8,192.03 MiB** (`8,589,968,768` bytes, matching the 8 GiB 30-qubit state
+  vector plus workspace). NVML sampled peak device occupancy was **8,631 MiB**
+  (~10.5% of 80 GiB VRAM). Host RSS peaked at 379 MiB on CUDA versus 8,359 MiB
+  on CPU8.
+- **Scope:** Case `#7` clears the discovery speed and numerical criteria but
+  exceeds WQS's current 26-qubit production width ceiling (`GPU-007`). It is
+  retained as a measured size-extension candidate deferred to any future
+  >26-qubit admission, memory-tier and exact-image acceptance design.
+
+### Lane 2: Conditional 8K scqubits dense tier (Cases `#14` and `#15`)
+
+Lane 2 ran with a bounded 40-minute (2,400 s) phase cap and a 360-second
+per-trial timeout (fixture SHA-256
+`5ea00a8d5aa8a7b9f8ed62a052b89ab191b2b319cfde748e078ef7d81df00e10`).
+
+- **Case `#14` (`Fluxonium` D8192, 32 eigenpairs):** 3 / 3 eight-thread
+  `cpu-dense` trials passed (`residual 6.04 × 10⁻¹⁶`,
+  `orthogonality 7.93 × 10⁻¹⁵`, peak host RSS 9.23 GiB) with a **269.11 s**
+  median fresh-child latency (`247.68–283.70 s`). Host Hamiltonian construction
+  consumed **252.77 s** (**93.9%**) at the median, dense diagonalization took
+  **14.81 s** (**5.5%**), and imports/encoding took 1.56 s (0.6%). All 3 / 3
+  one-thread `gpu-dense` trials timed out at 360 s (NVML sampled peaks
+  425–847 MiB, max GPU utilization 1–3%), stalled in single-threaded host
+  Hamiltonian construction before completing GPU diagonalization. Even if the
+  GPU arm reused eight-thread host construction and reduced solve time to zero,
+  Amdahl's law caps fresh-child speedup at **1.06×** (`1.058×` at the median;
+  `1.058–1.066×` across the three trials), preventing it from meeting the 1.5×
+  threshold without rewriting Hamiltonian construction on GPU.
+- **Case `#15` (`FluxQubit` D8281 / `ncut=45`, 32 eigenpairs):** Unreached when
+  Lane 2 stopped at the bounded 40-minute phase cap (`exit 124`). Deferred as
+  unmeasured rather than spending further cloud compute, because physical basis
+  convergence for this FluxQubit fixture was already established at D1089
+  (transition shifts below a millihertz and `5.11 × 10⁻¹²` operator error from
+  D1089 to D2025) and no tested dense `scqubits` cell from D61 through D8192
+  met the 1.5× fresh-child criterion.
+
+### December 26 allocation, cost and teardown accounting
+
+| Managed Job | Allocation | Terminal status | Controller elapsed | Quote-based compute |
+| --- | --- | --- | ---: | ---: |
+| 492 | Internal RTX 5060 Ti (28q qsim) | `SUCCEEDED` | 1,406.40 s | $0.00 |
+| 493 | Runpod CA A100-80GB (early exit on host-RAM formatting) | `SUCCEEDED` | 150.36 s | $0.07 |
+| 494 | Runpod CA A100-80GB (30q qsim + 8K scqubits) | `SUCCEEDED` | 3,376.77 s | $1.68 |
+| **December 26 Runpod subtotal** | **Jobs 493–494 at $1.79/hour** | **Cleaned up** | **3,527.13 s** | **$1.75** |
+
+Adding $1.75 to the prior cumulative round planning estimate ($8.65, which
+already includes the $3 ancillary allowance) brings the closing round planning
+estimate to **$10.40** against the **$25.00** hard cap (**$14.60** headroom).
+Post-run `sky jobs queue --all-users --skip-finished` and
+`sky status --all-users` confirmed zero active owned GPU or Runpod allocations.
+Provider invoice charges remain unverified through SkyPilot. Raw receipts,
+traces and controller logs are retained privately.
+
+## Final discovery disposition
+
+| Engine and operation | Size / regime | Measured evidence | Final disposition |
+| --- | --- | --- | --- |
+| `scqubits` dense eigensystems and operators | D61–D4225 (Transmon, Fluxonium, FluxQubit), D8192 Fluxonium; D8281 FluxQubit deferred/unmeasured | All completed D61–D4225 cells missed 1.5× (0.99–1.30× on A100 2K/4K); D8192 Fluxonium hit a ≤1.06× Amdahl ceiling from 93.9% host construction; physical convergence already met by D1024/D1089. | **Keep CPU (closed)** |
+| `scqubits` sparse eigensystems | D511 Transmon, FluxQubit | Failed D511 energy tolerance by ~0.00028 GHz on 5/5 trials; FluxQubit failed with `CUSPARSE_STATUS_NOT_SUPPORTED`. | **Keep CPU — disqualified (closed)** |
+| `qsim` selected probabilities | ≤24 qubits (depth 20) | 0.997× on A100 (20 pairs), 1.32–1.40× on RTX 3060, slower on ready GPU API worker. Depth-60 24q screened 2.07–2.11× fresh-child on RTX 3060 without API qualification. | **Keep CPU (closed)** |
+| `qsim` selected probabilities | 26 qubits, depth 60 | Confirmed 1.87–1.92× (A100, 20 pairs) and 5.47–5.55× (RTX 3060, 20 pairs), CUPTI traces, 9.89× exact-image, 1.84× cold / 3.00× ready API, and 2026-11-29 held production release on RTX 5060 Ti. | **Held-release-verified GPU canary candidate (closed)** |
+| `qsim` terminal measurement sampling | ≤26 qubits (24q/26q depth 20, 4,096 shots) | Matched 20-pair confirmation on RTX 5060 Ti gave 0.99× (24q) and 1.12× (26q), both below 1.5×. | **Keep CPU (closed)** |
+| `qsim` wide circuits | 28q depth-60 probabilities & 4,096-shot sampling; 30q depth-60 probabilities | Screened 10.31× (28q probs, RTX 5060 Ti), 2.71× (28q sampling, RTX 5060 Ti) and 24.26× (30q probs, A100-80GB, 8,192.03 MiB traced VRAM); all exceed WQS's 26-qubit ceiling. | **Measured size-extension candidates — deferred to future >26q admission design (closed)** |

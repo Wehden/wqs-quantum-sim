@@ -15,10 +15,72 @@ FIXTURES = Path(__file__).with_name('cases.json')
 GIB = 1024**3
 
 
+def case_dimension(label, cutoff):
+    cls = label.removesuffix('HighRatio')
+    return cutoff if cls == 'Fluxonium' else (2 * cutoff + 1) ** (2 if cls == 'FluxQubit' else 1)
+
+
+def memory_estimate_bytes(dimension):
+    # Conservative discovery bound for native construction plus solver/validation copies.
+    return 2 * GIB + 320 * dimension * dimension
+
+
+def nvml_memory_snapshot():
+    """Read single-GPU NVML memory snapshot via nvidia-smi when available."""
+    snapshot = {'source': 'nvidia-smi', 'observed_at': time.time(), 'status': 'unavailable'}
+    try:
+        result = subprocess.run(
+            ['nvidia-smi', '--query-gpu=name,memory.used,memory.free,memory.total', '--format=csv,noheader,nounits'],
+            capture_output=True, text=True, check=True, timeout=10,
+        )
+        lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+        if len(lines) != 1:
+            snapshot['status'] = 'ambiguous_devices'
+            return snapshot
+        parts = [part.strip() for part in lines[0].split(',')]
+        if len(parts) != 4:
+            return snapshot
+        name = parts[0]
+        used, free, total = (int(value) for value in parts[1:])
+        if 0 <= used <= total and 0 <= free <= total and total > 0:
+            snapshot.update(
+                status='observed', device_name=name,
+                used_bytes=used * 1024**2, free_bytes=free * 1024**2, total_bytes=total * 1024**2,
+            )
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    return snapshot
+
+
+def select_reference(results):
+    for key in (('cpu-dense', 1), ('cpu-dense', 8)):
+        if key in results:
+            return key, results[key]
+    return None, None
+
+
+def plan_arms(model, *, gpu, dense_only=False, skip_cpu1=False):
+    arms = []
+    if not skip_cpu1:
+        arms.append(('cpu-dense', 1))
+    arms.append(('cpu-dense', 8))
+    if model == 'Transmon':
+        arms.append(('cpu-structured', 1))
+    if not dense_only and model in ('FluxQubit', 'Transmon'):
+        arms.append(('cpu-sparse', 8))
+    if gpu:
+        arms.append(('gpu-dense', 1))
+        if not dense_only and model in ('FluxQubit', 'Transmon'):
+            arms.append(('gpu-sparse', 1))
+    return arms
+
+
 def child(args):
     start = time.monotonic()
-    resource.setrlimit(resource.RLIMIT_AS, (args.as_gib * GIB,) * 2)
+    if args.as_gib > 0:
+        resource.setrlimit(resource.RLIMIT_AS, (args.as_gib * GIB,) * 2)
     resource.setrlimit(resource.RLIMIT_FSIZE, (12 * 1024**2,) * 2)
+    address_limit = resource.getrlimit(resource.RLIMIT_AS)[0]
     import numpy as np
     from scipy import linalg, sparse
     import scqubits as scq
@@ -26,7 +88,9 @@ def child(args):
 
     assert scq.__version__ == '4.3.1'
     cp = None
+    nvml_before = nvml_after = None
     if args.arm.startswith('gpu'):
+        nvml_before = nvml_memory_snapshot()
         import cupy as cp
         assert cp.cuda.runtime.getDeviceCount() == 1
         cp.cuda.runtime.free(0)
@@ -37,9 +101,8 @@ def child(args):
     fixtures = json.loads(FIXTURES.read_text())
     label, cutoff, levels, operation = fixtures['screen'][args.child]
     cls = label.removesuffix('HighRatio')
-    dimension = cutoff if cls == 'Fluxonium' else (2*cutoff+1)**(2 if cls == 'FluxQubit' else 1)
-    # Conservative discovery bound for native construction plus solver/validation copies.
-    estimate = 2 * GIB + 320 * dimension * dimension
+    dimension = case_dimension(label, cutoff)
+    estimate = memory_estimate_bytes(dimension)
     assert estimate <= args.ram_gib * GIB * .75
     params = {**fixtures['models'][label], ('cutoff' if cls == 'Fluxonium' else 'ncut'): cutoff}
     model = getattr(scq, cls)(**params)
@@ -108,6 +171,8 @@ def child(args):
             arrays['operator'] = v.conj().T @ (op @ v)
     np.savez(args.output, **arrays)
     ended = time.monotonic()
+    if cp is not None:
+        nvml_after = nvml_memory_snapshot()
     assert all(np.isfinite(a).all() for a in arrays.values())
     orthogonality = residual = None
     if not values_only:
@@ -119,7 +184,9 @@ def child(args):
                       'construct_s':constructed-start-imports,'solve_s':solved-constructed,
                       'output_s':ended-solved,'fresh_s':ended-start,
                       'device_event_ms':device_math,'rss_peak_kib':resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
+                      'address_limit_bytes':None if address_limit == resource.RLIM_INFINITY else address_limit,
                       'pool_bytes':cp.get_default_memory_pool().total_bytes() if cp is not None else None,
+                      'nvml_before':nvml_before,'nvml_after':nvml_after,
                       'residual':residual,'orthogonality':orthogonality,'bytes':args.output.stat().st_size}))
 
 
@@ -155,15 +222,7 @@ def run(args):
     with tempfile.TemporaryDirectory() as directory:
         for index in indices:
             model, _, _, _ = fixtures['screen'][index]
-            arms = [('cpu-dense',1), ('cpu-dense',8)]
-            if model == 'Transmon':
-                arms.append(('cpu-structured',1))
-            if model in ('FluxQubit', 'Transmon'):
-                arms.append(('cpu-sparse',8))
-            if args.gpu:
-                arms.append(('gpu-dense',1))
-                if model in ('FluxQubit', 'Transmon'):
-                    arms.append(('gpu-sparse',1))
+            arms = plan_arms(model, gpu=args.gpu, dense_only=args.dense_only, skip_cpu1=args.skip_cpu1)
             for trial in range(args.trials):
                 receipts, results = {}, {}
                 ordered = arms.copy()
@@ -177,8 +236,20 @@ def run(args):
                     env.update(CUPY_CACHE_DIR=str(Path(directory)/'cupy'), HOME=directory)
                     command = [sys.executable, __file__, '--child', str(index),'--output', str(path), '--arm', arm,
                                '--threads', str(threads), '--as-gib', str(args.as_gib), '--ram-gib', str(args.ram_gib), '--vram-gib', str(args.vram_gib)]
+                    telemetry = None
+                    log = Path(directory) / 'telemetry.csv'
                     try:
-                        proc = subprocess.run(command, env=env, capture_output=True, text=True, timeout=120)
+                        if arm.startswith('gpu'):
+                            try:
+                                with log.open('w') as fd:
+                                    telemetry = subprocess.Popen(
+                                        ['nvidia-smi', '--query-gpu=memory.used,utilization.gpu',
+                                         '--format=csv,noheader,nounits', '--loop-ms=100'],
+                                        stdout=fd, stderr=subprocess.DEVNULL,
+                                    )
+                            except OSError:
+                                telemetry = None
+                        proc = subprocess.run(command, env=env, capture_output=True, text=True, timeout=args.timeout)
                         if proc.returncode:
                             receipt = {'status':'failed','error':proc.stderr[-1200:]}
                         else:
@@ -188,8 +259,24 @@ def run(args):
                                     results[arm,threads] = dict(data)
                     except subprocess.TimeoutExpired:
                         receipt = {'status':'timeout'}
+                    finally:
+                        if telemetry is not None:
+                            telemetry.terminate()
+                            try:
+                                telemetry.wait(timeout=5)
+                            except subprocess.TimeoutExpired:
+                                telemetry.kill()
+                                telemetry.wait(timeout=5)
+                            points = [line.split(',') for line in log.read_text().splitlines()]
+                            parsed = [(int(parts[0]), int(parts[1])) for parts in points
+                                      if len(parts) == 2 and parts[0].strip().isdigit() and parts[1].strip().isdigit()]
+                            peak_mib = max((m for m, _ in parsed), default=None)
+                            receipt.update(
+                                nvml_peak_used_bytes=None if peak_mib is None else peak_mib * 1024**2,
+                                nvml_max_gpu_util_percent=max((u for _, u in parsed), default=None),
+                            )
                     receipts[arm,threads] = receipt
-                ref = results.get(('cpu-dense', 1))
+                ref_key, ref = select_reference(results)
                 for key, record in receipts.items():
                     if record['status'] == 'ok':
                         try:
@@ -201,21 +288,38 @@ def run(args):
                         except (AssertionError, ValueError) as error:
                             record.update(status='incorrect', reason=str(error)[:1000])
                     print(json.dumps({**record,'case':index,'case_spec':fixtures['screen'][index],
-                                      'arm':key[0],'threads':key[1],'trial':trial}),flush=True)
+                                      'arm':key[0],'threads':key[1],'trial':trial,
+                                      'reference_arm':None if ref_key is None else f'{ref_key[0]}:{ref_key[1]}'}),flush=True)
     return 0
 
 
-if __name__ == '__main__':
+def parse_args(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument('--child', type=int)
     parser.add_argument('--output', type=Path)
     parser.add_argument('--arm', choices=('cpu-dense','cpu-structured','cpu-sparse','gpu-dense','gpu-sparse'))
     parser.add_argument('--threads', type=int, choices=(1,8), default=1)
-    parser.add_argument('--as-gib', type=int, choices=(12,48), default=12)
-    parser.add_argument('--ram-gib', type=int, choices=(16,64), default=16)
-    parser.add_argument('--vram-gib', type=int, choices=(16,24), default=16)
+    parser.add_argument('--as-gib', type=int, default=12)
+    parser.add_argument('--ram-gib', type=int, default=16)
+    parser.add_argument('--vram-gib', type=int, default=16)
     parser.add_argument('--cases', default='all')
-    parser.add_argument('--trials', type=int, choices=(1,5,20), default=5)
+    parser.add_argument('--trials', type=int, default=5)
+    parser.add_argument('--timeout', type=int, default=120)
+    parser.add_argument('--dense-only', action='store_true')
+    parser.add_argument('--skip-cpu1', action='store_true')
     parser.add_argument('--gpu', action='store_true')
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.as_gib < 0:
+        parser.error('--as-gib must be >= 0')
+    if args.ram_gib <= 0 or args.vram_gib <= 0:
+        parser.error('--ram-gib and --vram-gib must be positive integers')
+    if not 1 <= args.timeout <= 600:
+        parser.error('--timeout must be between 1 and 600 seconds')
+    if args.trials < 1:
+        parser.error('--trials must be >= 1')
+    return args
+
+
+if __name__ == '__main__':
+    args = parse_args()
     child(args) if args.child is not None else run(args)
