@@ -386,6 +386,30 @@ def test_verify_wide_sampling_hoeffding_28q():
     assert probe.verify_wide_sampling(bad_dtype, cuda, 28, 'random')['reason'] == 'invalid_sample_array'
 
 
+def test_verify_wide_sampling_ghz_validates_support_and_analytic_balance():
+    rng = np.random.default_rng(7)
+    cpu_ok = [np.repeat(rng.integers(0, 2, size=(4096, 1), dtype=np.uint8), 28, axis=1) for _ in range(5)]
+    cuda_ok = [np.repeat(rng.integers(0, 2, size=(4096, 1), dtype=np.uint8), 28, axis=1) for _ in range(5)]
+    paired = probe.verify_wide_sampling(cpu_ok, cuda_ok, 28, 'ghz')
+    assert paired['passed']
+    assert 0.45 <= paired['intervals']['cpu'][0] <= paired['intervals']['cpu'][1] <= 0.55
+    assert 0.45 <= paired['intervals']['cuda'][0] <= paired['intervals']['cuda'][1] <= 0.55
+
+    cpu_only = probe.verify_wide_sampling(cpu_ok, None, 28, 'ghz')
+    assert cpu_only['passed']
+
+    zeros = [np.zeros((4096, 28), dtype=np.uint8) for _ in range(5)]
+    both_zeros = probe.verify_wide_sampling(zeros, zeros, 28, 'ghz')
+    assert not both_zeros['passed'] and both_zeros['reason'] == 'distribution_failure'
+
+    cpu_zeros = probe.verify_wide_sampling(zeros, None, 28, 'ghz')
+    assert not cpu_zeros['passed'] and cpu_zeros['reason'] == 'distribution_failure'
+
+    bad_support = [np.zeros((4096, 28), dtype=np.uint8)]
+    bad_support[0][0, 0] = 1
+    assert probe.verify_wide_sampling(bad_support, None, 28, 'ghz')['reason'] == 'ghz_support_mismatch'
+
+
 def test_paired_speedup_summary_bootstrap_and_criteria():
     fast = probe.paired_speedup_summary([20.0, 21.0, 20.5, 22.0, 20.2], [5.0, 5.1, 5.2, 5.3, 5.0])
     assert fast['median_speedup'] == pytest.approx(20.5 / 5.1)

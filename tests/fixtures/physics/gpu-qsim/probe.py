@@ -1095,12 +1095,34 @@ def verify_wide_sampling(cpu_rows_list, cuda_rows_list, width, kind='random'):
                                **({'cuda': int(len(cuda_pool))} if cuda_rows_list else {})),
             reason=None if (cpu_ok and cuda_ok) else 'control_support_mismatch',
         )
-    if not cuda_rows_list:
-        return dict(passed=True, kind=kind, shots_per_arm=dict(cpu=int(len(cpu_pool))))
-    cuda_pool = np.concatenate(cuda_rows_list, axis=0)
+    ghz_detail = {}
     if kind == 'ghz':
-        if not (np.all(cpu_pool == cpu_pool[:, :1]) and np.all(cuda_pool == cuda_pool[:, :1])):
-            return dict(passed=False, kind=kind, reason='ghz_support_mismatch')
+        arms = {'cpu': cpu_pool}
+        if cuda_rows_list:
+            arms['cuda'] = np.concatenate(cuda_rows_list, axis=0)
+        shots_per_arm = {arm: int(len(pool)) for arm, pool in arms.items()}
+        if not all(np.all(pool == pool[:, :1]) for pool in arms.values()):
+            return dict(passed=False, kind=kind, shots_per_arm=shots_per_arm, reason='ghz_support_mismatch')
+        rates = {arm: float(pool[:, 0].mean()) for arm, pool in arms.items()}
+        radii = {
+            arm: math.sqrt(math.log(2 * len(arms) / 0.01) / (2 * len(pool)))
+            for arm, pool in arms.items()
+        }
+        intervals = {arm: [rates[arm] - radii[arm], rates[arm] + radii[arm]] for arm in arms}
+        analytic_ok = all(0.45 <= low and high <= 0.55 for low, high in intervals.values())
+        ghz_detail = dict(rates=rates, intervals=intervals)
+        if not analytic_ok:
+            return dict(
+                passed=False, kind=kind, shots_per_arm=shots_per_arm,
+                **ghz_detail, reason='distribution_failure',
+            )
+        if not cuda_rows_list:
+            return dict(passed=True, kind=kind, shots_per_arm=shots_per_arm, **ghz_detail)
+        cuda_pool = arms['cuda']
+    else:
+        if not cuda_rows_list:
+            return dict(passed=True, kind=kind, shots_per_arm=dict(cpu=int(len(cpu_pool))))
+        cuda_pool = np.concatenate(cuda_rows_list, axis=0)
     num_metrics = 2 * width - 1
 
     def observables(arr):
@@ -1117,6 +1139,7 @@ def verify_wide_sampling(cpu_rows_list, cuda_rows_list, width, kind='random'):
         passed=passed, kind=kind, metric_count=num_metrics,
         shots_per_arm=dict(cpu=int(len(cpu_pool)), cuda=int(len(cuda_pool))),
         max_abs_delta=max_abs_delta, radius=radius, upper_bound=max_abs_delta + radius,
+        **ghz_detail,
         reason=None if passed else 'distribution_failure',
     )
 
