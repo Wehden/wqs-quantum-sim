@@ -1164,6 +1164,21 @@ def paired_speedup_summary(cpu_times, cuda_times, *, resamples=10000, seed=184):
     )
 
 
+def _vram_within_envelope(device, alloc_trace=None, nvml_peak=None):
+    """Return False when observed CUPTI or NVML peak VRAM exceeds 75% of device capacity."""
+    device_total = (device or {}).get('total_bytes', 0)
+    if type(device_total) is not int or device_total <= 0:
+        return True
+    limit = device_total * 0.75
+    if isinstance(alloc_trace, dict) and alloc_trace.get('status') == 'measured':
+        peak = alloc_trace.get('peak_bytes')
+        if type(peak) is int and peak > limit:
+            return False
+    if type(nvml_peak) is int and nvml_peak > limit:
+        return False
+    return True
+
+
 def _valid_wide_kernel_trace(trace):
     """Return True when a wide CUDA replay recorded complete, non-empty CUPTI kernel proof."""
     if not isinstance(trace, dict):
@@ -1269,11 +1284,7 @@ def wide_invoke(args, request, directory, arm, case_id, trial, *, replay=False):
             record['status'] = 'resource_refusal'
             return None, record
         if arm == 'cuda':
-            device_total = proof.get('device', {}).get('total_bytes', 0)
-            alloc = proof.get('allocation_trace', {})
-            if (device_total > 0 and alloc.get('status') == 'measured'
-                    and isinstance(alloc.get('peak_bytes'), int)
-                    and alloc['peak_bytes'] > device_total * 0.75):
+            if not _vram_within_envelope(proof.get('device'), proof.get('allocation_trace')):
                 record['status'] = 'resource_refusal'
                 return None, record
             if proof.get('native_module') != CUDA_MODULE or not proof.get('synchronized'):
@@ -1317,6 +1328,13 @@ def wide_invoke(args, request, directory, arm, case_id, trial, *, replay=False):
                 nvml_peak_used_bytes=None if peak_mib is None else peak_mib * 1024**2,
                 nvml_max_gpu_util_percent=max((u for _, u in parsed_pts), default=None),
             )
+    if arm == 'cuda' and record.get('status') == 'passed':
+        proof = record.get('proof') or {}
+        if not _vram_within_envelope(
+            proof.get('device'), proof.get('allocation_trace'),
+            record.get('nvml_peak_used_bytes'),
+        ):
+            record['status'] = 'resource_refusal'
     return (arrays if record.get('status') == 'passed' else None), record
 
 
@@ -1452,12 +1470,28 @@ def run_wide(args):
             ),
         )
         replay_ok = True
+        vram_ok = True
         if use_gpu:
-            cell['peak_vram_bytes'] = dict(
-                cupti_allocation_peak=max(vram_peaks, default=None),
-                nvml_sampled_peak=max(nvml_peaks, default=None),
+            cupti_peak = max(vram_peaks, default=None)
+            nvml_peak = max(nvml_peaks, default=None)
+            replay_proof = (replay_record or {}).get('proof') or {}
+            cell_device = device_info or replay_proof.get('device')
+            vram_ok = (
+                _vram_within_envelope(
+                    cell_device,
+                    dict(status='measured', peak_bytes=cupti_peak) if type(cupti_peak) is int else None,
+                    nvml_peak,
+                )
+                and _vram_within_envelope(
+                    cell_device, None, (replay_record or {}).get('nvml_peak_used_bytes'),
+                )
             )
-            replay_trace = (replay_record or {}).get('proof', {}).get('kernel_trace')
+            cell['peak_vram_bytes'] = dict(
+                cupti_allocation_peak=cupti_peak,
+                nvml_sampled_peak=nvml_peak,
+                within_envelope=vram_ok,
+            )
+            replay_trace = replay_proof.get('kernel_trace')
             replay_ok = (
                 replay_record is not None
                 and replay_record.get('status') == 'passed'
@@ -1486,7 +1520,7 @@ def run_wide(args):
         if use_gpu and len(cpu_times) == args.trials and len(cuda_times) == args.trials:
             cell['speedup'] = paired_speedup_summary(cpu_times, cuda_times)
 
-        cell_ok = valid_pairs == args.trials and replay_ok
+        cell_ok = valid_pairs == args.trials and replay_ok and vram_ok
         if operation == 'sample' and cpu_samples:
             sampling_check = verify_wide_sampling(
                 cpu_samples, cuda_samples if use_gpu else None, width, kind,
@@ -1502,8 +1536,8 @@ def run_wide(args):
             )
 
         if not cell_ok:
-            cell['status'] = 'failed'
-            cell['disposition'] = 'failed'
+            cell['status'] = 'resource_refusal' if not vram_ok else 'failed'
+            cell['disposition'] = 'resource_refusal' if not vram_ok else 'failed'
             all_passed = False
         elif not use_gpu:
             cell['status'] = 'passed'

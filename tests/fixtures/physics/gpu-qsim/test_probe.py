@@ -567,6 +567,107 @@ def test_run_wide_marks_uncertain_bootstrap_win_unqualified(tmp_path, monkeypatc
     assert cell['disposition'] == 'unqualified_uncertain'
 
 
+def test_run_wide_refuses_nvml_fallback_peak_over_vram_envelope(tmp_path, monkeypatch):
+    arrays = _fake_prob_arrays(28)
+
+    def fake_wide_invoke(args, request, directory, arm, case_id, trial, *, replay=False):
+        if replay:
+            return arrays, dict(
+                case=case_id, trial=trial, arm='cuda', replay=True, status='passed',
+                nvml_peak_used_bytes=2 * 1024**3,
+                proof=dict(
+                    device=dict(name='Fake GPU', ordinal=0, total_bytes=16 * 1024**3),
+                    kernel_trace=_valid_kernel_trace(),
+                ),
+            )
+        fresh = 20.0 if arm == 'cpu' else 5.0
+        rec = dict(
+            case=case_id, trial=trial, arm=arm, replay=False, status='passed',
+            fresh_seconds=fresh, rss_peak_bytes=1024,
+            proof=dict(
+                native_module=probe.CUDA_MODULE if arm == 'cuda' else 'qsimcirq.qsim_avx2',
+                native_sha256='0' * 64,
+                device=dict(name='Fake GPU', ordinal=0, total_bytes=16 * 1024**3),
+                allocation_trace=dict(status='unavailable', reason='missing_vram_lib'),
+            ),
+        )
+        if arm == 'cuda':
+            rec['nvml_peak_used_bytes'] = 13 * 1024**3
+        return arrays, rec
+
+    monkeypatch.setattr(probe, 'wide_invoke', fake_wide_invoke)
+    receipt = tmp_path / 'wide-nvml-over-budget'
+    args = probe.build_parser().parse_args([
+        '--wide', '--wide-cases', '6', '--trials', '5', '--cpu-threads', '8',
+        '--gpu', '--timeout', '60', '--receipt', str(receipt),
+    ])
+    assert probe.run_wide(args) == 1
+    summary = json.loads((receipt / 'summary.json').read_text())
+    assert summary['status'] == 'incomplete'
+    cell = summary['cases']['6']
+    assert cell['peak_vram_bytes']['cupti_allocation_peak'] is None
+    assert cell['peak_vram_bytes']['nvml_sampled_peak'] == 13 * 1024**3
+    assert cell['peak_vram_bytes']['within_envelope'] is False
+    assert cell['status'] == 'resource_refusal'
+    assert cell['disposition'] == 'resource_refusal'
+
+
+def test_wide_invoke_refuses_nvml_fallback_peak_over_vram_envelope(tmp_path, monkeypatch):
+    child = tmp_path / 'fake_wide_child_nvml.py'
+    child.write_text(f"""
+import hashlib
+import json
+import os
+from pathlib import Path
+import sys
+import time
+import numpy as np
+
+child_dir = Path(sys.argv[sys.argv.index('--child-dir') + 1])
+request_bytes = (child_dir / 'request.json').read_bytes()
+telemetry_log = child_dir / 'telemetry.csv'
+deadline = time.monotonic() + 2.0
+while time.monotonic() < deadline and (not telemetry_log.is_file() or telemetry_log.stat().st_size == 0):
+    time.sleep(0.01)
+np.savez_compressed(
+    child_dir / 'result.npz',
+    bitstrings=np.asarray(['0000']),
+    amplitudes=np.asarray([1.0 + 0.0j], dtype=np.complex128),
+    probabilities=np.asarray([1.0], dtype=np.float64),
+)
+now = time.monotonic()
+proof = dict(
+    pid=os.getpid(),
+    arm='cuda',
+    request_sha256=hashlib.sha256(request_bytes).hexdigest(),
+    status='ok',
+    native_module={probe.CUDA_MODULE!r},
+    native_sha256='0' * 64,
+    synchronized=True,
+    device=dict(name='Fake GPU', ordinal=0, total_bytes=16 * 1024**3),
+    allocation_trace=dict(status='unavailable'),
+    rss_peak_bytes=1024,
+    solve_seconds=0.1,
+    output_finished=now,
+)
+print(json.dumps(proof), flush=True)
+""")
+    fake_bin = tmp_path / 'bin'
+    fake_bin.mkdir()
+    fake_smi = fake_bin / 'nvidia-smi'
+    fake_smi.write_text('#!/bin/sh\necho "13312, 95"\n')
+    fake_smi.chmod(0o755)
+    monkeypatch.setenv('PATH', str(fake_bin), prepend=probe.os.pathsep)
+    monkeypatch.setattr(probe, '__file__', str(child))
+    args = SimpleNamespace(cpu_threads=2, timeout=30, host_bytes=16 * probe.GIB, vram_lib=None)
+    arrays, record = probe.wide_invoke(
+        args, {'operation': 'basis_probabilities'}, tmp_path / 'attempt', 'cuda', 6, 0,
+    )
+    assert arrays is None
+    assert record['nvml_peak_used_bytes'] == 13312 * 1024**2
+    assert record['status'] == 'resource_refusal'
+
+
 def test_wide_child_cuda_does_not_set_rlimit_as(tmp_path, monkeypatch, capsys):
     (tmp_path / 'request.json').write_text('{}')
     configure = Mock()
