@@ -302,3 +302,529 @@ sys.exit(1)
         assert attempt['worker_failure'] == 'execution_failed'
         assert attempt['proof']['diagnostic_phase'] == phase
         assert 'private exception text' not in json.dumps(attempt)
+
+
+def test_wide_request_generation_and_scoped_width_guard():
+    from qsim import qasm_adapter
+
+    req6, idx6 = probe.wide_request_for(6, 0)
+    assert req6['input_format'] == 'qasm2' and req6['operation'] == 'basis_probabilities'
+    assert req6['bit_order'] == 'big' and len(req6['bitstrings']) == 64 and len(set(idx6)) == 64
+    assert idx6[:3] == [0, (1 << 28) - 1, (1 << 27) | (1 << 24)]
+    assert [int(b, 2) for b in req6['bitstrings']] == idx6
+
+    req7, idx7 = probe.wide_request_for(7, 0)
+    assert req7['input_format'] == 'qasm3' and req7['operation'] == 'basis_probabilities'
+    assert req7['bit_order'] == 'little' and len(req7['bitstrings']) == 64 and len(set(idx7)) == 64
+    assert idx7[:3] == [0, (1 << 30) - 1, (1 << 29) | (1 << 26)]
+    assert [int(b[::-1], 2) for b in req7['bitstrings']] == idx7
+
+    req10, idx10 = probe.wide_request_for(10, 0)
+    assert req10['input_format'] == 'qasm2' and req10['operation'] == 'sample'
+    assert req10['shots'] == 4096 and idx10 is None
+
+    # Production qasm_adapter still rejects >26q; private _wide_preflight permits up to 30q and rejects 31q.
+    with pytest.raises(ValueError, match='resource_limit'):
+        qasm_adapter._preflight(req6['circuit'], 1)
+    assert probe._wide_preflight(req6['circuit'], 1) == (28, 0)
+    assert probe._wide_preflight(req7['circuit'], 1) == (30, 0)
+    assert probe._wide_preflight(req10['circuit'], 4096) == (28, 28)
+    with pytest.raises(ValueError, match='resource_limit'):
+        probe._wide_preflight('OPENQASM 2.0; include "qelib1.inc"; qreg q[31];', 1)
+
+
+def test_verify_wide_probabilities_pass_and_fail():
+    bits = np.array(['00000000', '11111111', '10010000'])
+    amps = np.array([0.0 + 0.0j, 0.0 + 0.0j, 1.0 + 0.0j], dtype=np.complex128)
+    probs = np.abs(amps) ** 2
+    cpu = {'bitstrings': bits, 'amplitudes': amps, 'probabilities': probs}
+
+    near = {
+        'bitstrings': bits,
+        'amplitudes': amps + np.array([1e-6, 0.0, -1e-4]),
+        'probabilities': probs + np.array([1e-6, 0.0, -1.5e-4]),
+    }
+    passed_random = probe.verify_wide_probabilities(cpu, near, 8, 'random')
+    assert passed_random['passed'] and passed_random['amp_ok'] and passed_random['prob_ok']
+    assert probe.verify_wide_probabilities(cpu, near, 8, 'control')['reason'] == 'control_probability'
+
+    near_ctrl = {
+        'bitstrings': bits,
+        'amplitudes': amps + np.array([1e-6, 0.0, -1e-6]),
+        'probabilities': probs + np.array([1e-6, 0.0, -1e-6]),
+    }
+    passed_ctrl = probe.verify_wide_probabilities(cpu, near_ctrl, 8, 'control')
+    assert passed_ctrl['passed'] and passed_ctrl['control_ok']
+
+    bad_amp = {'bitstrings': bits, 'amplitudes': amps + 5e-4, 'probabilities': probs}
+    failed_amp = probe.verify_wide_probabilities(cpu, bad_amp, 8, 'random')
+    assert not failed_amp['passed'] and failed_amp['reason'] == 'amplitude_tolerance'
+
+    bad_prob = {'bitstrings': bits, 'amplitudes': amps, 'probabilities': probs + 5e-4}
+    failed_prob = probe.verify_wide_probabilities(cpu, bad_prob, 8, 'random')
+    assert not failed_prob['passed'] and failed_prob['reason'] == 'probability_tolerance'
+
+    bad_bits = {'bitstrings': bits[::-1], 'amplitudes': amps, 'probabilities': probs}
+    assert probe.verify_wide_probabilities(cpu, bad_bits, 8, 'random')['reason'] == 'bitstring_mismatch'
+
+
+def test_verify_wide_sampling_hoeffding_28q():
+    rng = np.random.default_rng(42)
+    cpu = [rng.integers(0, 2, size=(4096, 28), dtype=np.uint8) for _ in range(5)]
+    cuda = [rng.integers(0, 2, size=(4096, 28), dtype=np.uint8) for _ in range(5)]
+    ok = probe.verify_wide_sampling(cpu, cuda, 28, 'random')
+    assert ok['passed']
+    assert ok['metric_count'] == 55
+    assert ok['shots_per_arm'] == {'cpu': 20480, 'cuda': 20480}
+    assert ok['radius'] == pytest.approx(0.0312517, abs=1e-4)
+
+    biased = [np.ones((4096, 28), dtype=np.uint8) for _ in range(5)]
+    bad = probe.verify_wide_sampling(cpu, biased, 28, 'random')
+    assert not bad['passed'] and bad['reason'] == 'distribution_failure'
+
+    bad_dtype = [arr.astype(np.int8) for arr in cpu]
+    assert probe.verify_wide_sampling(bad_dtype, cuda, 28, 'random')['reason'] == 'invalid_sample_array'
+
+
+def test_verify_wide_sampling_ghz_validates_support_and_analytic_balance():
+    rng = np.random.default_rng(7)
+    cpu_ok = [np.repeat(rng.integers(0, 2, size=(4096, 1), dtype=np.uint8), 28, axis=1) for _ in range(5)]
+    cuda_ok = [np.repeat(rng.integers(0, 2, size=(4096, 1), dtype=np.uint8), 28, axis=1) for _ in range(5)]
+    paired = probe.verify_wide_sampling(cpu_ok, cuda_ok, 28, 'ghz')
+    assert paired['passed']
+    assert 0.45 <= paired['intervals']['cpu'][0] <= paired['intervals']['cpu'][1] <= 0.55
+    assert 0.45 <= paired['intervals']['cuda'][0] <= paired['intervals']['cuda'][1] <= 0.55
+
+    cpu_only = probe.verify_wide_sampling(cpu_ok, None, 28, 'ghz')
+    assert cpu_only['passed']
+
+    zeros = [np.zeros((4096, 28), dtype=np.uint8) for _ in range(5)]
+    both_zeros = probe.verify_wide_sampling(zeros, zeros, 28, 'ghz')
+    assert not both_zeros['passed'] and both_zeros['reason'] == 'distribution_failure'
+
+    cpu_zeros = probe.verify_wide_sampling(zeros, None, 28, 'ghz')
+    assert not cpu_zeros['passed'] and cpu_zeros['reason'] == 'distribution_failure'
+
+    bad_support = [np.zeros((4096, 28), dtype=np.uint8)]
+    bad_support[0][0, 0] = 1
+    assert probe.verify_wide_sampling(bad_support, None, 28, 'ghz')['reason'] == 'ghz_support_mismatch'
+
+
+def test_paired_speedup_summary_bootstrap_and_criteria():
+    fast = probe.paired_speedup_summary([20.0, 21.0, 20.5, 22.0, 20.2], [5.0, 5.1, 5.2, 5.3, 5.0])
+    assert fast['median_speedup'] == pytest.approx(20.5 / 5.1)
+    assert fast['meets_speed_criterion'] and fast['ci_low_clears_1_5x'] and fast['ci_low_clears_0_5s']
+    assert fast['qualified']
+    assert fast['speedup_ci95'][0] <= fast['median_speedup'] <= fast['speedup_ci95'][1]
+
+    noisy = probe.paired_speedup_summary([2.0, 4.0, 4.0, 4.0, 4.0], [2.5, 2.5, 2.5, 2.5, 2.5])
+    assert noisy['meets_speed_criterion']
+    assert not noisy['ci_low_clears_1_5x']
+    assert not noisy['qualified']
+
+    slow = probe.paired_speedup_summary([6.0, 6.1, 6.2, 6.3, 6.4], [5.8, 5.9, 6.0, 6.1, 6.2])
+    assert not slow['meets_speed_criterion'] and not slow['qualified']
+
+
+@pytest.mark.parametrize('kernel_trace, expected_status', [
+    (None, 'missing_device_proof'),
+    ({'kind': 'CUPTI_CONCURRENT_KERNEL', 'status': 'unavailable', 'reason': 'OSError'}, 'missing_device_proof'),
+    ({'kind': 'CUPTI_CONCURRENT_KERNEL', 'status': 'observed', 'context_id': 1,
+      'dropped_records': 0, 'kernel_count': 0, 'sample_kernels': []}, 'missing_device_proof'),
+    ({'kind': 'CUPTI_CONCURRENT_KERNEL', 'status': 'observed', 'context_id': 1,
+      'dropped_records': 2, 'kernel_count': 5,
+      'sample_kernels': [{'device': 0, 'context': 1, 'name': 'ApplyGateH', 'start': 10, 'end': 20}]},
+     'missing_device_proof'),
+    ({'kind': 'CUPTI_CONCURRENT_KERNEL', 'status': 'observed', 'context_id': 1,
+      'dropped_records': 0, 'kernel_count': 5,
+      'sample_kernels': [{'device': 0, 'context': 1, 'name': 'ApplyGateH', 'start': 10, 'end': 20}]},
+     'passed'),
+])
+def test_wide_invoke_validates_cuda_replay_kernel_trace(tmp_path, monkeypatch, kernel_trace, expected_status):
+    child = tmp_path / 'fake_wide_child.py'
+    child.write_text(f"""
+import hashlib
+import json
+import os
+from pathlib import Path
+import sys
+import time
+import numpy as np
+
+child_dir = Path(sys.argv[sys.argv.index('--child-dir') + 1])
+request_bytes = (child_dir / 'request.json').read_bytes()
+np.savez_compressed(
+    child_dir / 'result.npz',
+    bitstrings=np.asarray(['0000']),
+    amplitudes=np.asarray([1.0 + 0.0j], dtype=np.complex128),
+    probabilities=np.asarray([1.0], dtype=np.float64),
+)
+now = time.monotonic()
+proof = dict(
+    pid=os.getpid(),
+    arm='cuda',
+    request_sha256=hashlib.sha256(request_bytes).hexdigest(),
+    status='ok',
+    native_module={probe.CUDA_MODULE!r},
+    native_sha256='0' * 64,
+    synchronized=True,
+    device=dict(name='Fake GPU', ordinal=0, total_bytes=16 * 1024**3),
+    rss_peak_bytes=1024,
+    solve_seconds=0.1,
+    output_finished=now,
+)
+trace = {kernel_trace!r}
+if trace is not None:
+    proof['kernel_trace'] = trace
+print(json.dumps(proof), flush=True)
+""")
+    monkeypatch.setattr(probe, '__file__', str(child))
+    args = SimpleNamespace(cpu_threads=2, timeout=30, host_bytes=16 * probe.GIB, vram_lib=None)
+    arrays, record = probe.wide_invoke(args, {'operation': 'basis_probabilities'}, tmp_path / 'replay', 'cuda', 6, 0, replay=True)
+    assert record['status'] == expected_status
+    assert (arrays is not None) == (expected_status == 'passed')
+
+
+def _fake_prob_arrays(width=28):
+    bits = np.array(['0' * width, '1' * width, '1001' + '0' * (width - 4)])
+    amps = np.array([0.0 + 0.0j, 0.0 + 0.0j, 1.0 + 0.0j], dtype=np.complex128)
+    probs = np.abs(amps) ** 2
+    return {'bitstrings': bits, 'amplitudes': amps, 'probabilities': probs}
+
+
+def _valid_kernel_trace():
+    return {
+        'kind': 'CUPTI_CONCURRENT_KERNEL',
+        'status': 'observed',
+        'context_id': 1,
+        'dropped_records': 0,
+        'kernel_count': 42,
+        'sample_kernels': [{'device': 0, 'context': 1, 'name': 'ApplyGateH', 'start': 100, 'end': 250}],
+    }
+
+
+@pytest.mark.parametrize('replay_record, expected_exit, expected_status, expected_disposition', [
+    ({'status': 'timeout', 'case': 6, 'trial': 0, 'arm': 'cuda', 'replay': True}, 1, 'failed', 'failed'),
+    ({'status': 'missing_device_proof', 'case': 6, 'trial': 0, 'arm': 'cuda', 'replay': True,
+      'proof': {'kernel_trace': {'kind': 'CUPTI_CONCURRENT_KERNEL', 'status': 'unavailable'}}},
+     1, 'failed', 'failed'),
+    ({'status': 'passed', 'case': 6, 'trial': 0, 'arm': 'cuda', 'replay': True,
+      'proof': {'kernel_trace': {'kind': 'CUPTI_CONCURRENT_KERNEL', 'status': 'observed',
+                                 'context_id': 1, 'dropped_records': 1, 'kernel_count': 10,
+                                 'sample_kernels': [{'device': 0, 'context': 1, 'name': 'k', 'start': 1, 'end': 2}]}}},
+     1, 'failed', 'failed'),
+    ({'status': 'passed', 'case': 6, 'trial': 0, 'arm': 'cuda', 'replay': True,
+      'proof': {'kernel_trace': _valid_kernel_trace()}},
+     0, 'passed', 'promote_candidate'),
+])
+def test_run_wide_requires_valid_replay_kernel_proof(
+    tmp_path, monkeypatch, replay_record, expected_exit, expected_status, expected_disposition,
+):
+    arrays = _fake_prob_arrays(28)
+
+    def fake_wide_invoke(args, request, directory, arm, case_id, trial, *, replay=False):
+        if replay:
+            return (arrays if replay_record['status'] == 'passed' else None), dict(replay_record)
+        fresh = 20.0 if arm == 'cpu' else 5.0
+        return arrays, dict(
+            case=case_id, trial=trial, arm=arm, replay=False, status='passed',
+            fresh_seconds=fresh, rss_peak_bytes=1024,
+            proof=dict(
+                native_module=probe.CUDA_MODULE if arm == 'cuda' else 'qsimcirq.qsim_avx2',
+                native_sha256='0' * 64,
+                device=dict(name='Fake GPU', ordinal=0, total_bytes=16 * 1024**3),
+                allocation_trace=dict(status='measured', peak_bytes=1024),
+            ),
+        )
+
+    monkeypatch.setattr(probe, 'wide_invoke', fake_wide_invoke)
+    receipt = tmp_path / 'wide-replay-gate'
+    args = probe.build_parser().parse_args([
+        '--wide', '--wide-cases', '6', '--trials', '5', '--cpu-threads', '8',
+        '--gpu', '--timeout', '60', '--receipt', str(receipt),
+    ])
+    assert probe.run_wide(args) == expected_exit
+    summary = json.loads((receipt / 'summary.json').read_text())
+    assert summary['status'] == ('passed' if expected_exit == 0 else 'incomplete')
+    cell = summary['cases']['6']
+    assert cell['status'] == expected_status
+    assert cell['disposition'] == expected_disposition
+    assert cell['replay']['passed'] == (expected_exit == 0)
+
+
+def test_run_wide_marks_uncertain_bootstrap_win_unqualified(tmp_path, monkeypatch):
+    arrays = _fake_prob_arrays(28)
+    cpu_times = [2.0, 4.0, 4.0, 4.0, 4.0]
+    cuda_times = [2.5, 2.5, 2.5, 2.5, 2.5]
+
+    def fake_wide_invoke(args, request, directory, arm, case_id, trial, *, replay=False):
+        if replay:
+            return arrays, dict(
+                case=case_id, trial=trial, arm='cuda', replay=True, status='passed',
+                proof=dict(kernel_trace=_valid_kernel_trace()),
+            )
+        fresh = cpu_times[trial] if arm == 'cpu' else cuda_times[trial]
+        return arrays, dict(
+            case=case_id, trial=trial, arm=arm, replay=False, status='passed',
+            fresh_seconds=fresh, rss_peak_bytes=1024,
+            proof=dict(
+                native_module=probe.CUDA_MODULE if arm == 'cuda' else 'qsimcirq.qsim_avx2',
+                native_sha256='0' * 64,
+                device=dict(name='Fake GPU', ordinal=0, total_bytes=16 * 1024**3),
+                allocation_trace=dict(status='measured', peak_bytes=1024),
+            ),
+        )
+
+    monkeypatch.setattr(probe, 'wide_invoke', fake_wide_invoke)
+    receipt = tmp_path / 'wide-uncertain'
+    args = probe.build_parser().parse_args([
+        '--wide', '--wide-cases', '6', '--trials', '5', '--cpu-threads', '8',
+        '--gpu', '--timeout', '60', '--receipt', str(receipt),
+    ])
+    assert probe.run_wide(args) == 0
+    summary = json.loads((receipt / 'summary.json').read_text())
+    cell = summary['cases']['6']
+    assert cell['status'] == 'passed'
+    assert cell['speedup']['meets_speed_criterion'] is True
+    assert cell['speedup']['ci_low_clears_1_5x'] is False
+    assert cell['speedup']['qualified'] is False
+    assert cell['disposition'] == 'unqualified_uncertain'
+
+
+def test_run_wide_refuses_nvml_fallback_peak_over_vram_envelope(tmp_path, monkeypatch):
+    arrays = _fake_prob_arrays(28)
+
+    def fake_wide_invoke(args, request, directory, arm, case_id, trial, *, replay=False):
+        if replay:
+            return arrays, dict(
+                case=case_id, trial=trial, arm='cuda', replay=True, status='passed',
+                nvml_peak_used_bytes=2 * 1024**3,
+                proof=dict(
+                    device=dict(name='Fake GPU', ordinal=0, total_bytes=16 * 1024**3),
+                    kernel_trace=_valid_kernel_trace(),
+                ),
+            )
+        fresh = 20.0 if arm == 'cpu' else 5.0
+        rec = dict(
+            case=case_id, trial=trial, arm=arm, replay=False, status='passed',
+            fresh_seconds=fresh, rss_peak_bytes=1024,
+            proof=dict(
+                native_module=probe.CUDA_MODULE if arm == 'cuda' else 'qsimcirq.qsim_avx2',
+                native_sha256='0' * 64,
+                device=dict(name='Fake GPU', ordinal=0, total_bytes=16 * 1024**3),
+                allocation_trace=dict(status='unavailable', reason='missing_vram_lib'),
+            ),
+        )
+        if arm == 'cuda':
+            rec['nvml_peak_used_bytes'] = 13 * 1024**3
+        return arrays, rec
+
+    monkeypatch.setattr(probe, 'wide_invoke', fake_wide_invoke)
+    receipt = tmp_path / 'wide-nvml-over-budget'
+    args = probe.build_parser().parse_args([
+        '--wide', '--wide-cases', '6', '--trials', '5', '--cpu-threads', '8',
+        '--gpu', '--timeout', '60', '--receipt', str(receipt),
+    ])
+    assert probe.run_wide(args) == 1
+    summary = json.loads((receipt / 'summary.json').read_text())
+    assert summary['status'] == 'incomplete'
+    cell = summary['cases']['6']
+    assert cell['peak_vram_bytes']['cupti_allocation_peak'] is None
+    assert cell['peak_vram_bytes']['nvml_sampled_peak'] == 13 * 1024**3
+    assert cell['peak_vram_bytes']['within_envelope'] is False
+    assert cell['status'] == 'resource_refusal'
+    assert cell['disposition'] == 'resource_refusal'
+
+
+def test_wide_invoke_refuses_nvml_fallback_peak_over_vram_envelope(tmp_path, monkeypatch):
+    child = tmp_path / 'fake_wide_child_nvml.py'
+    child.write_text(f"""
+import hashlib
+import json
+import os
+from pathlib import Path
+import sys
+import time
+import numpy as np
+
+child_dir = Path(sys.argv[sys.argv.index('--child-dir') + 1])
+request_bytes = (child_dir / 'request.json').read_bytes()
+telemetry_log = child_dir / 'telemetry.csv'
+deadline = time.monotonic() + 2.0
+while time.monotonic() < deadline and (not telemetry_log.is_file() or telemetry_log.stat().st_size == 0):
+    time.sleep(0.01)
+np.savez_compressed(
+    child_dir / 'result.npz',
+    bitstrings=np.asarray(['0000']),
+    amplitudes=np.asarray([1.0 + 0.0j], dtype=np.complex128),
+    probabilities=np.asarray([1.0], dtype=np.float64),
+)
+now = time.monotonic()
+proof = dict(
+    pid=os.getpid(),
+    arm='cuda',
+    request_sha256=hashlib.sha256(request_bytes).hexdigest(),
+    status='ok',
+    native_module={probe.CUDA_MODULE!r},
+    native_sha256='0' * 64,
+    synchronized=True,
+    device=dict(name='Fake GPU', ordinal=0, total_bytes=16 * 1024**3),
+    allocation_trace=dict(status='unavailable'),
+    rss_peak_bytes=1024,
+    solve_seconds=0.1,
+    output_finished=now,
+)
+print(json.dumps(proof), flush=True)
+""")
+    fake_bin = tmp_path / 'bin'
+    fake_bin.mkdir()
+    fake_smi = fake_bin / 'nvidia-smi'
+    fake_smi.write_text('#!/bin/sh\necho "13312, 95"\n')
+    fake_smi.chmod(0o755)
+    monkeypatch.setenv('PATH', str(fake_bin), prepend=probe.os.pathsep)
+    monkeypatch.setattr(probe, '__file__', str(child))
+    args = SimpleNamespace(cpu_threads=2, timeout=30, host_bytes=16 * probe.GIB, vram_lib=None)
+    arrays, record = probe.wide_invoke(
+        args, {'operation': 'basis_probabilities'}, tmp_path / 'attempt', 'cuda', 6, 0,
+    )
+    assert arrays is None
+    assert record['nvml_peak_used_bytes'] == 13312 * 1024**2
+    assert record['status'] == 'resource_refusal'
+
+
+def test_run_wide_fails_when_timed_cuda_lacks_all_vram_telemetry(tmp_path, monkeypatch):
+    arrays = _fake_prob_arrays(28)
+
+    def fake_wide_invoke(args, request, directory, arm, case_id, trial, *, replay=False):
+        if replay:
+            return arrays, dict(
+                case=case_id, trial=trial, arm='cuda', replay=True, status='passed',
+                proof=dict(
+                    device=dict(name='Fake GPU', ordinal=0, total_bytes=16 * 1024**3),
+                    kernel_trace=_valid_kernel_trace(),
+                ),
+            )
+        fresh = 20.0 if arm == 'cpu' else 5.0
+        return arrays, dict(
+            case=case_id, trial=trial, arm=arm, replay=False, status='passed',
+            fresh_seconds=fresh, rss_peak_bytes=1024,
+            nvml_peak_used_bytes=None,
+            proof=dict(
+                native_module=probe.CUDA_MODULE if arm == 'cuda' else 'qsimcirq.qsim_avx2',
+                native_sha256='0' * 64,
+                device=dict(name='Fake GPU', ordinal=0, total_bytes=16 * 1024**3),
+                allocation_trace=dict(status='unavailable', reason='missing_vram_lib'),
+            ),
+        )
+
+    monkeypatch.setattr(probe, 'wide_invoke', fake_wide_invoke)
+    receipt = tmp_path / 'wide-missing-vram'
+    args = probe.build_parser().parse_args([
+        '--wide', '--wide-cases', '6', '--trials', '5', '--cpu-threads', '8',
+        '--gpu', '--timeout', '60', '--receipt', str(receipt),
+    ])
+    assert probe.run_wide(args) == 1
+    summary = json.loads((receipt / 'summary.json').read_text())
+    assert summary['status'] == 'incomplete'
+    cell = summary['cases']['6']
+    assert cell['peak_vram_bytes']['cupti_allocation_peak'] is None
+    assert cell['peak_vram_bytes']['nvml_sampled_peak'] is None
+    assert cell['peak_vram_bytes']['measured_pairs'] == 0
+    assert cell['peak_vram_bytes']['within_envelope'] is False
+    assert cell['status'] == 'failed'
+    assert cell['disposition'] == 'failed'
+
+
+def test_wide_invoke_requires_vram_telemetry_on_timed_cuda(tmp_path, monkeypatch):
+    child = tmp_path / 'fake_wide_child_no_vram.py'
+    child.write_text(f"""
+import hashlib
+import json
+import os
+from pathlib import Path
+import sys
+import time
+import numpy as np
+
+child_dir = Path(sys.argv[sys.argv.index('--child-dir') + 1])
+request_bytes = (child_dir / 'request.json').read_bytes()
+np.savez_compressed(
+    child_dir / 'result.npz',
+    bitstrings=np.asarray(['0000']),
+    amplitudes=np.asarray([1.0 + 0.0j], dtype=np.complex128),
+    probabilities=np.asarray([1.0], dtype=np.float64),
+)
+now = time.monotonic()
+proof = dict(
+    pid=os.getpid(),
+    arm='cuda',
+    request_sha256=hashlib.sha256(request_bytes).hexdigest(),
+    status='ok',
+    native_module={probe.CUDA_MODULE!r},
+    native_sha256='0' * 64,
+    synchronized=True,
+    device=dict(name='Fake GPU', ordinal=0, total_bytes=16 * 1024**3),
+    allocation_trace=dict(status='unavailable'),
+    rss_peak_bytes=1024,
+    solve_seconds=0.1,
+    output_finished=now,
+)
+print(json.dumps(proof), flush=True)
+""")
+    fake_bin = tmp_path / 'bin'
+    fake_bin.mkdir()
+    fake_smi = fake_bin / 'nvidia-smi'
+    fake_smi.write_text('#!/bin/sh\nexit 1\n')
+    fake_smi.chmod(0o755)
+    monkeypatch.setenv('PATH', str(fake_bin), prepend=probe.os.pathsep)
+    monkeypatch.setattr(probe, '__file__', str(child))
+    args = SimpleNamespace(cpu_threads=2, timeout=30, host_bytes=16 * probe.GIB, vram_lib=None)
+    arrays, record = probe.wide_invoke(
+        args, {'operation': 'basis_probabilities'}, tmp_path / 'attempt', 'cuda', 6, 0,
+    )
+    assert arrays is None
+    assert record['status'] == 'missing_device_proof'
+
+
+def test_wide_child_cuda_does_not_set_rlimit_as(tmp_path, monkeypatch, capsys):
+    (tmp_path / 'request.json').write_text('{}')
+    configure = Mock()
+    monkeypatch.setattr(probe.resource, 'setrlimit', configure)
+    monkeypatch.setattr(probe.resource, 'getrlimit', Mock(side_effect=lambda limit: {
+        probe.resource.RLIMIT_AS: (probe.resource.RLIM_INFINITY,) * 2,
+        probe.resource.RLIMIT_FSIZE: (probe.MAX_FILE,) * 2,
+    }.get(limit, (0, 0))))
+    monkeypatch.setattr(probe, 'cuda_memory_snapshot', Mock(return_value={'status': 'observed', 'free_bytes': 1}))
+    monkeypatch.setattr(probe, '_init_wide_cuda', Mock(side_effect=ValueError('unsupported_runtime')))
+
+    probe.wide_child(SimpleNamespace(
+        wide_child='cuda', child_dir=tmp_path, case_id=6, trial=0,
+        cpu_threads=8, replay=False, vram_lib=None,
+    ))
+    assert configure.call_args_list == [
+        ((probe.resource.RLIMIT_FSIZE, (probe.MAX_FILE,) * 2),),
+        ((probe.resource.RLIMIT_CORE, (0, 0)),),
+    ]
+    proof = json.loads(capsys.readouterr().out)
+    assert proof['address_limit_bytes'] is None
+    assert proof['failure'] == 'unsupported_runtime'
+
+
+def test_run_wide_cpu_only_smoke_controls(tmp_path):
+    receipt = tmp_path / 'wide-smoke'
+    args = probe.build_parser().parse_args([
+        '--wide', '--wide-cases', '0,2', '--trials', '1', '--cpu-threads', '2',
+        '--cpu-only', '--timeout', '60', '--receipt', str(receipt),
+    ])
+    assert probe.run_wide(args) == 0
+    summary = json.loads((receipt / 'summary.json').read_text())
+    assert summary['status'] == 'passed'
+    assert summary['cases']['0']['status'] == 'passed'
+    assert summary['cases']['0']['disposition'] == 'cpu_only_verified'
+    assert summary['cases']['2']['status'] == 'passed'
+    assert summary['cases']['2']['sampling_verification']['passed']
+    events = [json.loads(line) for line in (receipt / 'receipt.jsonl').read_text().splitlines()]
+    attempts = {e['case']: e for e in events if e['kind'] == 'attempt'}
+    assert attempts[0]['proof']['options'] == {'f': 4, 't': 2, 'g': False, 'gmode': 0}
+    assert attempts[2]['proof']['options'] == {'f': 2, 't': 2, 'g': False, 'gmode': 0}
+

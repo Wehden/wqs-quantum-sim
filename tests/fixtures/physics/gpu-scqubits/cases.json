@@ -12,6 +12,7 @@
     ["FluxQubit", 10, 32, "operator"], ["FluxQubit", 16, 8, "values"],
     ["FluxQubit", 16, 32, "vectors"], ["FluxQubit", 22, 32, "operator"],
     ["FluxoniumHighRatio", 1024, 32, "operator"], ["FluxoniumHighRatio", 2048, 32, "operator"],
-    ["Fluxonium", 4096, 32, "vectors"], ["FluxQubit", 32, 32, "vectors"]
+    ["Fluxonium", 4096, 32, "vectors"], ["FluxQubit", 32, 32, "vectors"],
+    ["Fluxonium", 8192, 32, "vectors"], ["FluxQubit", 45, 32, "vectors"]
   ]
 }
