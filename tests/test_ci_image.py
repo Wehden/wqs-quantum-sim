@@ -430,8 +430,8 @@ def test_artifact_by_id_and_digest(tmp_path, monkeypatch, wrong):
         assert (tmp_path / "receipt").read_bytes() == b"original"
 
 
-@pytest.mark.parametrize("event,cuda", [("pull_request", True), ("push", False), ("workflow_dispatch", False)])
-def test_parent_retains_verified_bytes_only(tmp_path, monkeypatch, event, cuda):
+@pytest.mark.parametrize("event", ["pull_request", "push", "workflow_dispatch"])
+def test_parent_retains_verified_bytes_only(tmp_path, monkeypatch, event):
     import shutil
     import xml.etree.ElementTree as ET
 
@@ -443,7 +443,7 @@ def test_parent_retains_verified_bytes_only(tmp_path, monkeypatch, event, cuda):
     attempt, data = fixture(monkeypatch)
     source = tmp_path / "source"
     source.mkdir()
-    release.bundle(source, cuda)
+    release.bundle(source, cuda=True)
     worker = source / "worker.json"
     worker.write_text(json.dumps(dict(json.loads(worker.read_text()), image_id=physics.IMAGE_ID)))
     junit = source / artifacts.JUNIT
@@ -452,7 +452,7 @@ def test_parent_retains_verified_bytes_only(tmp_path, monkeypatch, event, cuda):
     parent.update(event=event, head_branch="main")
     if event != "pull_request":
         parent["head_sha"] = SHA
-    planned = parent["head_sha"] if cuda else ""
+    staging = event == "pull_request"
     producer = {
         "child": 5,
         "attempt": 1,
@@ -462,9 +462,9 @@ def test_parent_retains_verified_bytes_only(tmp_path, monkeypatch, event, cuda):
         "parent_attempt": 2,
         "head": parent["head_sha"],
         "event": event,
-        "cuda": planned,
+        "cuda": True,
     }
-    inventory = artifacts.proof(source, junit, SHA, cuda, producer)
+    inventory = artifacts.proof(source, junit, SHA, True, producer)
     (source / artifacts.INVENTORY).write_text(json.dumps(inventory))
     data["/actions/runs/5"].update(status="completed", conclusion="success")
     check = dict(
@@ -497,16 +497,16 @@ def test_parent_retains_verified_bytes_only(tmp_path, monkeypatch, event, cuda):
     monkeypatch.setattr(artifacts, "download", download)
     monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "output"))
     monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path / "summary"))
-    monkeypatch.setenv("WQS_HELD_GPU_CANARY", planned)
+    monkeypatch.delenv("WQS_HELD_GPU_CANARY", raising=False)
     for directory in ("qsim", "tests"):
         (tmp_path / directory).symlink_to(Path.cwd() / directory)
     monkeypatch.chdir(tmp_path)
     name = "wqs-release-" + SHA if event == "push" else "wqs-ci-only-1-2"
     api = fake(data)
     artifacts.fetch(api, attempt, 5, 222)
-    assert f"name={name}\nstaging={str(cuda).lower()}" in (tmp_path / "output").read_text()
+    assert f"name={name}\nstaging={str(staging).lower()}" in (tmp_path / "output").read_text()
     items = [{"id": 61, "name": name}, {"id": 62, "name": "physics-image-results-1-2"}]
-    if cuda:
+    if staging:
         items.append({"id": 63, "name": "wqs-cuda-staging-" + SHA})
     for item in items:
         item["digest"] = "sha256:" + "e" * 64
@@ -515,12 +515,65 @@ def test_parent_retains_verified_bytes_only(tmp_path, monkeypatch, event, cuda):
     monkeypatch.setenv("ARCHIVE_ID", "61")
     monkeypatch.setenv("PHYSICS_ID", "62")
     monkeypatch.setenv("CUDA_ID", "63")
-    monkeypatch.setenv("STAGING", str(cuda).lower())
+    monkeypatch.setenv("STAGING", str(staging).lower())
     artifacts.verify_parent(api, attempt)
     assert "verified=true" in (tmp_path / "output").read_text()
     (source / "api.tar").write_bytes(b"different")
     with pytest.raises(ValueError, match="Parent bytes changed"):
         artifacts.verify_parent(api, attempt)
+
+
+def test_unconditional_four_target_capture_and_ci_packaging_contracts(tmp_path, monkeypatch):
+    import xml.etree.ElementTree as ET
+
+    import test_cd_release as release
+    import test_physics_ci_contract as physics
+    from tools.ci import image_artifacts as artifacts
+
+    candidate = tmp_path / "candidate"
+    (candidate / "build" / "release").mkdir(parents=True)
+    (candidate / "test-results").mkdir(parents=True)
+    work = tmp_path / "work"
+    work.mkdir()
+    release.bundle(candidate / "build" / "release", cuda=True)
+    ET.ElementTree(physics.receipt()).write(candidate / "test-results" / artifacts.JUNIT)
+    event_path = tmp_path / "event.json"
+    event_path.write_text(json.dumps({"inputs": {"runner": "42", "parent": "1", "attempt": "2"}}))
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(event_path))
+    monkeypatch.setenv("CHECKOUT", SHA)
+    monkeypatch.setenv("GITHUB_RUN_ID", "5")
+    monkeypatch.setenv("GITHUB_JOB", "image")
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "1")
+    monkeypatch.setenv("PARENT_HEAD", "b" * 40)
+    monkeypatch.setenv("PARENT_EVENT", "pull_request")
+    monkeypatch.delenv("WQS_HELD_GPU_CANARY", raising=False)
+    monkeypatch.chdir(work)
+    artifacts.capture()
+    captured = json.loads((candidate / "build" / "release" / artifacts.INVENTORY).read_text())
+    assert set(captured["tested"]) == {"api", "controller", "worker", "worker-qsim-cuda"}
+    assert captured["producer"]["cuda"] is True
+
+    # Missing worker-qsim-cuda fails capture unconditionally.
+    (candidate / "build" / "release" / artifacts.INVENTORY).unlink()
+    (candidate / "build" / "release" / "worker-qsim-cuda.json").unlink()
+    (candidate / "build" / "release" / "worker-qsim-cuda.tar").unlink()
+    with pytest.raises(ValueError, match="Unexpected release outputs"):
+        artifacts.capture()
+
+    repo = Path(__file__).resolve().parents[1]
+    ci_text = (repo / ".github/workflows/ci.yml").read_text()
+    assert "WQS_HELD_GPU_CANARY" not in ci_text
+    dockerfile = (repo / "deploy/Dockerfile").read_text()
+    assert 'CUDAARCHS="80-real;86-real;120-real"' in dockerfile
+    assert "! printf '%s\\n' \"$targets\" | grep -q 'sm_70\\b'" in dockerfile
+    assert "qsim/gpu_routing.py" in dockerfile
+    check_release = (repo / "tools/ci/check-release.sh").read_text()
+    assert "gpu-plan" not in check_release and "WQS_HELD_GPU_CANARY" not in check_release
+    assert "worker._runtime_policy()" in check_release
+    assert "(p.parent, q)" in check_release
+    assert "pip check --python /opt/qsim-venv/bin/python" in check_release
+    smoke = (repo / "tools/cd/image_smoke.py").read_text()
+    assert "'cirq'" in smoke
 
 
 @pytest.mark.parametrize("observed", [119, 120, 125])

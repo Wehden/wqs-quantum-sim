@@ -1,6 +1,7 @@
 """Fixed remote worker. Circuit and physics inputs are data, never executable code."""
 import base64
 import collections
+import ctypes
 import io
 import hashlib
 import importlib.metadata
@@ -14,6 +15,16 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+
+from qsim import gpu_routing
+
+
+_GPU_ALLOWED_ERRORS = frozenset(gpu_routing.GPU_CIRCUIT_ERRORS.values())
+_MAX_SOURCE_BYTES = 16 * 1024 * 1024
+_MAX_OUTPUT_BYTES = 12 * 1024 * 1024
+_CPU_AS_LIMIT = 3 * 1024**3
+_CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR = 75
+_CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR = 76
 
 
 _PHYSICS_FORMATS = {'lindblad': 'lindblad_model', 'scqubits': 'scqubits_model', 'josim': 'josim_netlist'}
@@ -172,16 +183,477 @@ def _read_physics_payload(output):
         return _physics_failure(ValueError('invalid_result'))
 
 
+class _GpuCircuitError(ValueError):
+    def __init__(self, key, partial_telemetry=None):
+        super().__init__(key)
+        self.key = key
+        self.partial_telemetry = partial_telemetry
+
+
+def _gpu_circuit_failure(error_key="cuda_runtime_error", *, context=None, telemetry=None):
+    message = gpu_routing.GPU_CIRCUIT_ERRORS.get(
+        error_key, gpu_routing.GPU_CIRCUIT_ERRORS["cuda_runtime_error"]
+    )
+    validated = None
+    if telemetry is not None and context is not None:
+        try:
+            candidate = gpu_routing.validate_gpu_telemetry(telemetry, context, require_complete=False)
+            if candidate:
+                validated = candidate
+        except ValueError:
+            validated = None
+    return {"status": "FAILED", "error": message, "telemetry": validated}
+
+
+def _configure_cuda_driver(driver):
+    if not isinstance(driver, ctypes.CDLL):
+        return
+    driver.cuInit.argtypes = [ctypes.c_uint]
+    driver.cuInit.restype = ctypes.c_int
+    driver.cuDeviceGetCount.argtypes = [ctypes.POINTER(ctypes.c_int)]
+    driver.cuDeviceGetCount.restype = ctypes.c_int
+    driver.cuDeviceGet.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int]
+    driver.cuDeviceGet.restype = ctypes.c_int
+    driver.cuDeviceGetName.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int]
+    driver.cuDeviceGetName.restype = ctypes.c_int
+    driver.cuDeviceGetAttribute.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int]
+    driver.cuDeviceGetAttribute.restype = ctypes.c_int
+    driver.cuDevicePrimaryCtxRetain.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_int]
+    driver.cuDevicePrimaryCtxRetain.restype = ctypes.c_int
+    driver.cuCtxSetCurrent.argtypes = [ctypes.c_void_p]
+    driver.cuCtxSetCurrent.restype = ctypes.c_int
+    driver.cuMemGetInfo_v2.argtypes = [ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(ctypes.c_size_t)]
+    driver.cuMemGetInfo_v2.restype = ctypes.c_int
+    driver.cuCtxSynchronize.argtypes = []
+    driver.cuCtxSynchronize.restype = ctypes.c_int
+    release = getattr(driver, "cuDevicePrimaryCtxRelease_v2", None) or getattr(
+        driver, "cuDevicePrimaryCtxRelease", None
+    )
+    if release is not None:
+        release.argtypes = [ctypes.c_int]
+        release.restype = ctypes.c_int
+
+
+def _release_cuda_primary_ctx(driver, device):
+    try:
+        release = getattr(driver, "cuDevicePrimaryCtxRelease_v2", None) or getattr(
+            driver, "cuDevicePrimaryCtxRelease", None
+        )
+        if release is not None:
+            release(device)
+    except Exception:
+        pass
+
+
+def _cuda_preflight(min_free_vram_mib, *, driver_factory=None):
+    try:
+        driver = ctypes.CDLL("libcuda.so.1") if driver_factory is None else driver_factory()
+        _configure_cuda_driver(driver)
+    except (OSError, AttributeError):
+        raise _GpuCircuitError("cuda_unavailable") from None
+
+    try:
+        if driver.cuInit(0) != 0:
+            raise _GpuCircuitError("cuda_unavailable")
+        count = ctypes.c_int(0)
+        if driver.cuDeviceGetCount(ctypes.pointer(count)) != 0:
+            raise _GpuCircuitError("cuda_unavailable")
+        if count.value != 1:
+            raise _GpuCircuitError("cuda_device_invalid")
+        device = ctypes.c_int(0)
+        if driver.cuDeviceGet(ctypes.pointer(device), 0) != 0:
+            raise _GpuCircuitError("cuda_device_invalid")
+        name_buf = ctypes.create_string_buffer(256)
+        if driver.cuDeviceGetName(name_buf, len(name_buf), device.value) != 0:
+            raise _GpuCircuitError("cuda_device_invalid")
+        model = name_buf.value.decode("ascii", errors="ignore").strip()
+        if not gpu_routing._is_sanitized_accelerator_model(model):
+            raise _GpuCircuitError("cuda_device_invalid")
+        major = ctypes.c_int(0)
+        minor = ctypes.c_int(0)
+        if (
+            driver.cuDeviceGetAttribute(
+                ctypes.pointer(major), _CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, device.value
+            ) != 0
+            or driver.cuDeviceGetAttribute(
+                ctypes.pointer(minor), _CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, device.value
+            ) != 0
+        ):
+            raise _GpuCircuitError("cuda_device_invalid")
+        if (major.value, minor.value) < (8, 0) or not (0 <= minor.value < 10):
+            raise _GpuCircuitError("cuda_device_invalid")
+        compute_capability = float(f"{major.value}.{minor.value}")
+    except _GpuCircuitError:
+        raise
+    except (OSError, AttributeError, ValueError, TypeError):
+        raise _GpuCircuitError("cuda_unavailable") from None
+
+    ctx = ctypes.c_void_p()
+    retained = False
+    try:
+        if driver.cuDevicePrimaryCtxRetain(ctypes.pointer(ctx), device.value) != 0:
+            raise _GpuCircuitError("cuda_unavailable")
+        retained = True
+        if driver.cuCtxSetCurrent(ctx) != 0:
+            raise _GpuCircuitError("cuda_unavailable")
+        free_bytes = ctypes.c_size_t(0)
+        total_bytes = ctypes.c_size_t(0)
+        if driver.cuMemGetInfo_v2(ctypes.pointer(free_bytes), ctypes.pointer(total_bytes)) != 0:
+            raise _GpuCircuitError("cuda_unavailable")
+        if total_bytes.value <= 0 or free_bytes.value > total_bytes.value:
+            raise _GpuCircuitError("cuda_unavailable")
+        vram_total_mib = round(total_bytes.value / (1024 * 1024), 3)
+        vram_free_before_mib = round(free_bytes.value / (1024 * 1024), 3)
+        if free_bytes.value < min_free_vram_mib * 1024 * 1024:
+            raise _GpuCircuitError(
+                "insufficient_vram",
+                partial_telemetry={
+                    "accelerator_model": model,
+                    "compute_capability": compute_capability,
+                    "vram_total_mib": vram_total_mib,
+                    "vram_free_before_mib": vram_free_before_mib,
+                },
+            )
+    except Exception as exc:
+        if retained:
+            _release_cuda_primary_ctx(driver, device.value)
+        if isinstance(exc, _GpuCircuitError):
+            raise
+        raise _GpuCircuitError("cuda_unavailable") from None
+
+    return {
+        "driver": driver,
+        "device": device.value,
+        "ctx": ctx,
+        "accelerator_model": model,
+        "compute_capability": compute_capability,
+        "vram_total_mib": vram_total_mib,
+        "vram_free_before_mib": vram_free_before_mib,
+    }
+
+
+def _cuda_postflight_sync(cuda_state):
+    driver = cuda_state["driver"]
+    try:
+        if driver.cuCtxSynchronize() != 0:
+            raise _GpuCircuitError("cuda_sync_error")
+        free_bytes = ctypes.c_size_t(0)
+        total_bytes = ctypes.c_size_t(0)
+        if driver.cuMemGetInfo_v2(ctypes.pointer(free_bytes), ctypes.pointer(total_bytes)) != 0:
+            raise _GpuCircuitError("cuda_sync_error")
+        if total_bytes.value <= 0 or free_bytes.value > total_bytes.value:
+            raise _GpuCircuitError("cuda_sync_error")
+        vram_free_after_mib = round(free_bytes.value / (1024 * 1024), 3)
+        if vram_free_after_mib > cuda_state["vram_total_mib"]:
+            vram_free_after_mib = cuda_state["vram_total_mib"]
+        return vram_free_after_mib
+    except _GpuCircuitError:
+        raise
+    except (OSError, AttributeError, ValueError, TypeError):
+        raise _GpuCircuitError("cuda_sync_error") from None
+
+
+def _read_gpu_circuit_payload(output, context, *, allow_succeeded=True):
+    try:
+        output = Path(output)
+        if output.is_symlink() or not output.is_file() or output.stat().st_size > _MAX_OUTPUT_BYTES:
+            raise ValueError()
+        payload = json.loads(output.read_text(encoding="utf-8"))
+        if type(payload) is not dict:
+            raise ValueError()
+        status = payload.get("status")
+        if status == "SUCCEEDED":
+            if not allow_succeeded:
+                raise ValueError()
+            if (
+                set(payload) != {"status", "summary", "artifact", "telemetry"}
+                or type(payload["summary"]) is not dict
+                or type(payload["artifact"]) is not str
+                or not payload["artifact"]
+                or type(payload["telemetry"]) is not dict
+            ):
+                raise ValueError()
+            if len(base64.b64decode(payload["artifact"], validate=True)) > 9 * 1024 * 1024:
+                raise ValueError()
+            if len(json.dumps(payload["summary"], allow_nan=False).encode("utf-8")) > 2 * 1024 * 1024:
+                raise ValueError()
+            validated_telemetry = gpu_routing.validate_gpu_telemetry(
+                payload["telemetry"], context, require_complete=True
+            )
+            result = {
+                "status": "SUCCEEDED",
+                "summary": payload["summary"],
+                "artifact": payload["artifact"],
+                "telemetry": validated_telemetry,
+            }
+        elif status == "FAILED":
+            if set(payload) not in ({"status", "error"}, {"status", "error", "telemetry"}):
+                raise ValueError()
+            error_msg = payload.get("error")
+            if not isinstance(error_msg, str) or error_msg not in _GPU_ALLOWED_ERRORS:
+                raise ValueError()
+            raw_tel = payload.get("telemetry")
+            if raw_tel is None:
+                validated_telemetry = None
+            else:
+                validated_telemetry = gpu_routing.validate_gpu_telemetry(
+                    raw_tel, context, require_complete=False
+                )
+            result = {"status": "FAILED", "error": error_msg, "telemetry": validated_telemetry}
+        else:
+            raise ValueError()
+        if len(json.dumps(result, allow_nan=False).encode("utf-8")) > _MAX_OUTPUT_BYTES:
+            raise ValueError()
+        return result
+    except (OSError, ValueError, TypeError, KeyError, UnicodeError, RecursionError):
+        return _gpu_circuit_failure("output_invalid")
+
+
+def simulate_qsim_gpu(request, output, execution_context, *, cuda_driver_factory=None, simulator_factory=None):
+    """Execute a verified kind='qsim-gpu' circuit exclusively on native qsim_cuda with zero CPU fallback."""
+    output = Path(output)
+    started = time.monotonic()
+    valid_ctx = None
+    cuda_state = None
+    partial_telemetry = {}
+    try:
+        try:
+            valid_ctx = gpu_routing.validate_gpu_execution_context(execution_context, request)
+        except ValueError:
+            raise _GpuCircuitError("policy_mismatch") from None
+
+        wp = valid_ctx["worker_profile"]
+        iso = wp["isolation"]
+        exe = wp["execution"]
+        adm = valid_ctx["admission_summary"]
+        partial_telemetry["tier_id"] = valid_ctx["tier_id"]
+
+        if os.geteuid() != iso["uid"]:
+            raise _GpuCircuitError("policy_mismatch")
+        try:
+            _runtime_policy()
+        except ValueError:
+            raise _GpuCircuitError("policy_mismatch") from None
+
+        operation = adm["operation"]
+        if operation != "basis_probabilities" or operation not in exe["max_fused_gate_size"]:
+            raise _GpuCircuitError("unsupported_feature")
+
+        cuda_state = _cuda_preflight(exe["min_free_vram_mib"], driver_factory=cuda_driver_factory)
+        partial_telemetry.update({
+            "accelerator_model": cuda_state["accelerator_model"],
+            "compute_capability": cuda_state["compute_capability"],
+            "vram_total_mib": cuda_state["vram_total_mib"],
+            "vram_free_before_mib": cuda_state["vram_free_before_mib"],
+        })
+
+        import cirq
+        import numpy as np
+        import qsimcirq
+        from qsim.qasm_adapter import prepare
+
+        qsim_options = qsimcirq.QSimOptions(
+            cpu_threads=iso["native_threads"],
+            use_gpu=True,
+            gpu_mode=exe["gpu_mode"],
+            max_fused_gate_size=exe["max_fused_gate_size"][operation],
+        )
+        try:
+            simulator = (
+                qsimcirq.QSimSimulator(qsim_options=qsim_options)
+                if simulator_factory is None
+                else simulator_factory(qsimcirq, qsim_options)
+            )
+        except (ImportError, ValueError, RuntimeError, AttributeError):
+            raise _GpuCircuitError("native_module_mismatch") from None
+
+        native = getattr(simulator, "_sim_module", None)
+        if native is None or getattr(native, "__name__", None) != wp["native_module"]:
+            raise _GpuCircuitError("native_module_mismatch")
+        native_file = getattr(native, "__file__", None)
+        if not isinstance(native_file, str) or not native_file:
+            raise _GpuCircuitError("native_module_mismatch")
+        resolved_native = Path(native_file).resolve()
+        if not resolved_native.is_relative_to(Path(sys.prefix).resolve()) or not resolved_native.is_file():
+            raise _GpuCircuitError("native_module_mismatch")
+        with resolved_native.open("rb") as native_stream:
+            actual_sha = hashlib.file_digest(native_stream, "sha256").hexdigest()
+        if actual_sha != wp["native_sha256"]:
+            raise _GpuCircuitError("native_module_mismatch")
+        partial_telemetry["native_module"] = native.__name__
+        partial_telemetry["native_sha256"] = actual_sha
+
+        try:
+            circuit, metadata = prepare(request)
+        except ValueError as err:
+            prefix = str(err).partition(":")[0]
+            if prefix in ("invalid_circuit", "invalid_binding", "unsupported_feature", "resource_limit"):
+                raise _GpuCircuitError(prefix) from None
+            raise _GpuCircuitError("invalid_circuit") from None
+
+        qubits = metadata["qubits"]
+        if (
+            not (exe["min_qubits"] <= len(qubits) <= exe["max_qubits"])
+            or len(qubits) != adm["declared_qubits"]
+            or metadata.get("input_format") != adm["input_format"]
+        ):
+            raise _GpuCircuitError("circuit_mismatch")
+        if valid_ctx["tier_id"] == "qsim-gpu-26q-v1" and metadata.get("custom_gates"):
+            raise _GpuCircuitError("circuit_mismatch")
+
+        bitstrings = request.get("bitstrings")
+        if (
+            not isinstance(bitstrings, list)
+            or not 1 <= len(bitstrings) <= 256
+            or any(not isinstance(bits, str) or len(bits) != len(qubits) or set(bits) - {"0", "1"} for bits in bitstrings)
+        ):
+            raise _GpuCircuitError("invalid_circuit")
+        order = request.get("bit_order", "big")
+        if order not in ("big", "little"):
+            raise _GpuCircuitError("invalid_circuit")
+
+        circuit += cirq.Circuit(cirq.I(q) for q in qubits)
+        indices = [int(bits if order == "big" else bits[::-1], 2) for bits in bitstrings]
+        compiled = time.monotonic()
+
+        try:
+            amplitudes = simulator.compute_amplitudes(circuit, indices, qubit_order=qubits)
+        except MemoryError:
+            raise _GpuCircuitError("resource_limit") from None
+        except Exception:
+            raise _GpuCircuitError("cuda_runtime_error") from None
+
+        vram_free_after_mib = _cuda_postflight_sync(cuda_state)
+        executed = time.monotonic()
+
+        probabilities = np.asarray(np.abs(np.asarray(amplitudes, dtype=np.complex128)) ** 2, dtype=np.float64)
+        if (
+            probabilities.shape != (len(bitstrings),)
+            or probabilities.dtype != np.dtype("float64")
+            or not np.all(np.isfinite(probabilities))
+            or np.any(probabilities < 0.0)
+            or np.any(probabilities > 1.001)
+        ):
+            raise _GpuCircuitError("cuda_runtime_error")
+
+        buffer = io.BytesIO()
+        np.savez_compressed(
+            buffer,
+            bitstrings=np.asarray(bitstrings, dtype=f"U{len(qubits)}"),
+            probabilities=probabilities,
+        )
+        raw_npz = buffer.getvalue()
+        if len(raw_npz) > 9 * 1024 * 1024:
+            raise _GpuCircuitError("resource_limit")
+
+        compile_seconds = round(max(0.0, compiled - started), 6)
+        execution_seconds = round(max(0.0, executed - compiled), 6)
+        elapsed_seconds = round(max(0.0, time.monotonic() - started), 6)
+        summary = {
+            "engine": "qsim " + metadata["engine_version"],
+            "importer": "cirq " + metadata["importer_version"],
+            "input_format": request["input_format"],
+            "operation": "basis_probabilities",
+            "qubits": len(qubits),
+            "bitstrings": bitstrings,
+            "bit_order": order,
+            "probabilities": probabilities.tolist(),
+            "precision": "single",
+            "compile_seconds": compile_seconds,
+            "execution_seconds": execution_seconds,
+            "elapsed_seconds": elapsed_seconds,
+        }
+        if len(json.dumps(summary, allow_nan=False).encode("utf-8")) > 2 * 1024 * 1024:
+            raise _GpuCircuitError("resource_limit")
+
+        rss_peak_kib = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+        raw_telemetry = {
+            "tier_id": valid_ctx["tier_id"],
+            "native_module": native.__name__,
+            "native_sha256": actual_sha,
+            "accelerator_model": cuda_state["accelerator_model"],
+            "compute_capability": cuda_state["compute_capability"],
+            "vram_total_mib": cuda_state["vram_total_mib"],
+            "vram_free_before_mib": cuda_state["vram_free_before_mib"],
+            "vram_free_after_mib": vram_free_after_mib,
+            "rss_peak_kib": rss_peak_kib,
+            "compile_seconds": compile_seconds,
+            "execution_seconds": execution_seconds,
+            "elapsed_seconds": elapsed_seconds,
+        }
+        try:
+            validated_telemetry = gpu_routing.validate_gpu_telemetry(
+                raw_telemetry, valid_ctx, require_complete=True
+            )
+        except ValueError:
+            raise _GpuCircuitError("output_invalid") from None
+
+        payload = {
+            "status": "SUCCEEDED",
+            "summary": summary,
+            "artifact": base64.b64encode(raw_npz).decode("ascii"),
+            "telemetry": validated_telemetry,
+        }
+        encoded = json.dumps(payload, allow_nan=False)
+        if len(encoded.encode("utf-8")) > _MAX_OUTPUT_BYTES:
+            raise _GpuCircuitError("resource_limit")
+        output.write_text(encoded, encoding="utf-8")
+    except Exception as exc:
+        if isinstance(exc, _GpuCircuitError):
+            error_key = exc.key
+            if exc.partial_telemetry:
+                partial_telemetry.update(exc.partial_telemetry)
+        elif isinstance(exc, MemoryError):
+            error_key = "resource_limit"
+        else:
+            error_key = "cuda_runtime_error"
+        payload = _gpu_circuit_failure(error_key, context=valid_ctx, telemetry=partial_telemetry or None)
+        output.write_text(json.dumps(payload, allow_nan=False), encoding="utf-8")
+        raise SystemExit(1) from None
+    finally:
+        if cuda_state is not None:
+            _release_cuda_primary_ctx(cuda_state["driver"], cuda_state["device"])
+
+
 def simulate(source: Path, output: Path):
-    # Bound native compiler/sampler allocations as well as Python allocations.
-    resource.setrlimit(resource.RLIMIT_AS, (3 * 1024**3, 3 * 1024**3))
-    resource.setrlimit(resource.RLIMIT_FSIZE, (12 * 1024**2, 12 * 1024**2))
-    request = json.loads(source.read_text())
+    # Step 1: Unconditionally bound file writes and disable core dumps first.
+    resource.setrlimit(resource.RLIMIT_FSIZE, (_MAX_OUTPUT_BYTES, _MAX_OUTPUT_BYTES))
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    # Step 2: Verify source is a non-symlink regular file <= 16 MiB.
+    source = Path(source)
+    output = Path(output)
+    if source.is_symlink() or not source.is_file() or source.stat().st_size > _MAX_SOURCE_BYTES:
+        resource.setrlimit(resource.RLIMIT_AS, (_CPU_AS_LIMIT, _CPU_AS_LIMIT))
+        raise ValueError("invalid_circuit: invalid simulation input file")
+    # Step 3: Parse JSON from source.
+    try:
+        raw_payload = json.loads(source.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeError):
+        resource.setrlimit(resource.RLIMIT_AS, (_CPU_AS_LIMIT, _CPU_AS_LIMIT))
+        raise
+    # Step 4: Omit RLIMIT_AS ONLY for a strictly validated CUDA GPU circuit execution context.
+    request = raw_payload
     context = None
-    if type(request) is dict and set(request) == {'request','execution_context'}:
-        request,context = request['request'],request['execution_context']
-    if _is_physics(request):
-        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    validated_gpu_context = None
+    if type(raw_payload) is dict and set(raw_payload) == {'request', 'execution_context'}:
+        request, context = raw_payload['request'], raw_payload['execution_context']
+        if gpu_routing.is_gpu_circuit_context(context):
+            try:
+                candidate = gpu_routing.validate_gpu_execution_context(context, request)
+                wp = candidate['worker_profile']
+                if wp['backend'] == 'cuda' and wp['isolation']['address_space_bytes'] is None:
+                    validated_gpu_context = candidate
+            except ValueError:
+                validated_gpu_context = None
+    if validated_gpu_context is not None:
+        return simulate_qsim_gpu(request, output, validated_gpu_context)
+    # Step 5: Enforce 3 GiB RLIMIT_AS for all CPU, physics, and unvalidated children.
+    resource.setrlimit(resource.RLIMIT_AS, (_CPU_AS_LIMIT, _CPU_AS_LIMIT))
+    if gpu_routing.is_gpu_circuit_context(context):
+        payload = _gpu_circuit_failure("policy_mismatch")
+        output.write_text(json.dumps(payload, allow_nan=False), encoding="utf-8")
+        raise SystemExit(1)
+    if isinstance(request, dict) and _is_physics(request):
         return simulate_physics(request, output, context)
     if request.get("engine") == "aer":
         return simulate_aer(request, output)
@@ -433,7 +905,8 @@ def simulate_aer(request, output):
 
 def remote(*, simulator_module="qsim.worker", simulator_args=("simulate",), device_env=()):
     url = os.environ["QSIM_JOB_URL"]
-    headers = {"Authorization": "Bearer " + os.environ["QSIM_JOB_TOKEN"], "Content-Type": "application/json",
+    token = os.environ.pop("QSIM_JOB_TOKEN")
+    headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json",
                "X-WQSIM-Execution-Context": "2"}
 
     def call(payload=None):
@@ -457,39 +930,80 @@ def remote(*, simulator_module="qsim.worker", simulator_args=("simulate",), devi
         request,context = received['request'],received['execution_context']
     else:
         request = received
-    physics = _is_physics(request)
+    physics = isinstance(request, dict) and _is_physics(request)
+    env_context_raw = os.environ.get('QSIM_EXECUTION_CONTEXT')
+    has_any_context = env_context_raw is not None or context is not None
+    gpu_circuit = False
     if physics:
         try:
-            launched = json.loads(os.environ.get('QSIM_EXECUTION_CONTEXT','null'))
+            if env_context_raw is None or context is None:
+                raise ValueError('execution_policy_mismatch')
+            launched = json.loads(env_context_raw)
             if json.dumps(launched,sort_keys=True,allow_nan=False) != json.dumps(context,sort_keys=True,allow_nan=False):
                 raise ValueError('execution_policy_mismatch')
             _prepare_physics(request,context)
         except (ValueError,TypeError,KeyError,OSError):
             call(_physics_failure(ValueError('execution_policy_mismatch')))
             return 1
+    elif has_any_context:
+        try:
+            if env_context_raw is None or context is None:
+                raise ValueError('policy_mismatch')
+            launched = json.loads(env_context_raw)
+            if json.dumps(launched,sort_keys=True,allow_nan=False) != json.dumps(context,sort_keys=True,allow_nan=False):
+                raise ValueError('policy_mismatch')
+            if not gpu_routing.is_gpu_circuit_context(context):
+                raise ValueError('policy_mismatch')
+            context = gpu_routing.validate_gpu_execution_context(context, request)
+            if os.geteuid() != context['worker_profile']['isolation']['uid']:
+                raise ValueError('policy_mismatch')
+            _runtime_policy()
+            gpu_circuit = True
+        except (ValueError,TypeError,KeyError,OSError):
+            call(_gpu_circuit_failure('policy_mismatch'))
+            return 1
     call({"status": "RUNNING"})
     with tempfile.TemporaryDirectory() as directory:
         source, output = Path(directory) / "input.json", Path(directory) / "output.json"
-        source.write_text(json.dumps({'request':request,'execution_context':context} if physics else request))
+        if physics or gpu_circuit:
+            source.write_text(json.dumps({'request': request, 'execution_context': context}, allow_nan=False))
+        else:
+            source.write_text(json.dumps(request))
         # Do not give the native simulator job credentials or controller environment.
         env = {"PATH": os.environ["PATH"], "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1"}
         env.update({key: os.environ[key] for key in device_env if key in os.environ})
         if physics:
             env = {'PATH': '/usr/bin:/bin', 'OPENBLAS_NUM_THREADS': '1', 'OMP_NUM_THREADS': '1'}
+        elif gpu_circuit:
+            env = {'PATH': '/usr/bin:/bin', 'OPENBLAS_NUM_THREADS': '1', 'OMP_NUM_THREADS': '1'}
+            for key in ('CUDA_VISIBLE_DEVICES', 'LD_LIBRARY_PATH'):
+                if key in os.environ:
+                    env[key] = os.environ[key]
         streams = ({'stdin': subprocess.DEVNULL, 'stdout': subprocess.DEVNULL, 'stderr': subprocess.DEVNULL}
-                   if physics else {'capture_output': True})
+                   if (physics or gpu_circuit) else {'capture_output': True})
         try:
             process = subprocess.run([sys.executable, "-m", simulator_module, *simulator_args,
                                       str(source), str(output)],
                                      cwd=Path(__file__).resolve().parent.parent,
                                      env=env, **streams)
         except OSError:
-            if not physics:
+            if not (physics or gpu_circuit):
                 raise
             process = None
         if physics:
             payload = (_physics_failure(RuntimeError()) if process is None or process.returncode
                        else _read_physics_payload(output))
+        elif gpu_circuit:
+            if process is None:
+                payload = _gpu_circuit_failure('cuda_runtime_error')
+            elif process.returncode == 0:
+                payload = _read_gpu_circuit_payload(output, context, allow_succeeded=True)
+            elif output.is_symlink():
+                payload = _gpu_circuit_failure('output_invalid')
+            elif output.exists():
+                payload = _read_gpu_circuit_payload(output, context, allow_succeeded=False)
+            else:
+                payload = _gpu_circuit_failure('cuda_runtime_error')
         elif process.returncode:
             message = "Circuit simulation failed; check the circuit and service limits"
             if request['input_format'] in ('qasm2', 'qasm3') and request.get('operation') == 'sample':

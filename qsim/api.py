@@ -1,7 +1,9 @@
 import re
 import base64
 import binascii
+import io
 import json
+import math
 import os
 import secrets
 import shutil
@@ -9,16 +11,19 @@ import time
 import uuid
 import ipaddress
 import hashlib
+import zipfile
+import zlib
 from dataclasses import asdict
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Any
+import numpy as np
 from pydantic import WrapValidator
 from fastapi import Body, Depends, FastAPI, Header, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
-from . import settings, store
+from . import gpu_routing, settings, store
 from . import public_docs
 from .streams import router as stream_router
 from .http_boundary import HttpBoundary
@@ -150,6 +155,224 @@ def canonical_request(body):
     return json.dumps(canonical_body, sort_keys=True, separators=(",", ":"))
 
 
+_GPU_ALLOWED_ERRORS = frozenset(gpu_routing.GPU_CIRCUIT_ERRORS.values())
+_GPU_PROB_SUMMARY_KEYS = frozenset({
+    "engine",
+    "importer",
+    "input_format",
+    "operation",
+    "qubits",
+    "bitstrings",
+    "bit_order",
+    "probabilities",
+    "precision",
+    "compile_seconds",
+    "execution_seconds",
+    "elapsed_seconds",
+})
+_GPU_MAX_NPZ_BYTES = 9 * 1024 * 1024
+_GPU_MAX_UNCOMPRESSED_BYTES = 2 * 1024 * 1024
+_GPU_MAX_NPY_HEADER_BYTES = 4096
+_GPU_VERSION_ENGINE_RE = re.compile(r"qsim [A-Za-z0-9._+-]{1,64}")
+_GPU_VERSION_IMPORTER_RE = re.compile(r"cirq [A-Za-z0-9._+-]{1,64}")
+
+
+def _reserve_gpu_spend(db, job_id, context, now):
+    """Increment 2 spend-reservation hook (no-op in Increment 1)."""
+    return None
+
+
+def _validate_gpu_circuit_callback(
+    body: Completion,
+    artifact: bytes | None,
+    request: dict,
+    context: dict,
+) -> dict | None:
+    """Validate GPU circuit callback telemetry, allowlisted error/summary, and bounded NPZ before np.load."""
+    try:
+        valid_ctx = gpu_routing.validate_gpu_execution_context(context, request)
+        if body.status == "RUNNING":
+            if (
+                body.telemetry is not None
+                or body.summary is not None
+                or body.artifact is not None
+                or body.error is not None
+            ):
+                raise ValueError()
+            return None
+
+        if body.status == "FAILED":
+            if body.summary is not None or body.artifact is not None or artifact is not None:
+                raise ValueError()
+            if not isinstance(body.error, str) or body.error not in _GPU_ALLOWED_ERRORS:
+                raise ValueError()
+            if body.telemetry is None:
+                return None
+            return gpu_routing.validate_gpu_telemetry(body.telemetry, valid_ctx, require_complete=False)
+
+        if body.status != "SUCCEEDED":
+            raise ValueError()
+        if body.error is not None or body.telemetry is None:
+            raise ValueError()
+        validated_telemetry = gpu_routing.validate_gpu_telemetry(body.telemetry, valid_ctx, require_complete=True)
+
+        if type(body.summary) is not dict or type(artifact) is not bytes:
+            raise ValueError()
+        if len(artifact) > _GPU_MAX_NPZ_BYTES:
+            raise ValueError()
+        summary = body.summary
+        if len(json.dumps(summary, allow_nan=False).encode("utf-8")) > 2 * 1024 * 1024:
+            raise ValueError()
+
+        adm = valid_ctx["admission_summary"]
+        if adm["operation"] != "basis_probabilities" or request.get("operation") != "basis_probabilities":
+            raise ValueError()
+
+        req_bitstrings = request.get("bitstrings")
+        if not isinstance(req_bitstrings, list) or not req_bitstrings:
+            raise ValueError()
+        width = adm["declared_qubits"]
+        n_bs = len(req_bitstrings)
+        expected_order = request.get("bit_order", "big")
+
+        if set(summary.keys()) != _GPU_PROB_SUMMARY_KEYS:
+            raise ValueError()
+        if (
+            not isinstance(summary["engine"], str)
+            or _GPU_VERSION_ENGINE_RE.fullmatch(summary["engine"]) is None
+            or not isinstance(summary["importer"], str)
+            or _GPU_VERSION_IMPORTER_RE.fullmatch(summary["importer"]) is None
+            or summary["input_format"] != request.get("input_format")
+            or summary["operation"] != "basis_probabilities"
+            or type(summary["qubits"]) is not int
+            or summary["qubits"] != width
+            or type(summary["bitstrings"]) is not list
+            or summary["bitstrings"] != req_bitstrings
+            or summary["bit_order"] != expected_order
+            or summary["precision"] != "single"
+        ):
+            raise ValueError()
+        for timing_key in ("compile_seconds", "execution_seconds", "elapsed_seconds"):
+            val = summary[timing_key]
+            if type(val) not in (int, float) or not math.isfinite(val) or float(val) < 0.0:
+                raise ValueError()
+        summary_probs_raw = summary["probabilities"]
+        if (
+            type(summary_probs_raw) is not list
+            or len(summary_probs_raw) != n_bs
+            or any(
+                type(p) not in (int, float) or not math.isfinite(p) or float(p) < 0.0 or float(p) > 1.001
+                for p in summary_probs_raw
+            )
+        ):
+            raise ValueError()
+
+        expected_members = {"bitstrings.npy", "probabilities.npy"}
+        with zipfile.ZipFile(io.BytesIO(artifact)) as archive:
+            members = archive.infolist()
+            if len(members) != len(expected_members) or {m.filename for m in members} != expected_members:
+                raise ValueError()
+            if any(
+                m.flag_bits & 1
+                or m.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
+                or m.file_size < 0
+                for m in members
+            ):
+                raise ValueError()
+            if sum(m.file_size for m in members) > _GPU_MAX_UNCOMPRESSED_BYTES:
+                raise ValueError()
+            total_decompressed = 0
+            member_bytes: dict[str, bytes] = {}
+            for member in members:
+                remaining = _GPU_MAX_UNCOMPRESSED_BYTES - total_decompressed
+                member_limit = min(remaining, member.file_size)
+                member_read = 0
+                chunks: list[bytes] = []
+                with archive.open(member) as stream:
+                    while True:
+                        to_read = min(65536, member_limit - member_read + 1)
+                        chunk = stream.read(to_read)
+                        if not chunk:
+                            break
+                        member_read += len(chunk)
+                        if member_read > member_limit:
+                            raise ValueError()
+                        chunks.append(chunk)
+                if member_read != member.file_size:
+                    raise ValueError()
+                total_decompressed += member_read
+                member_bytes[member.filename] = b"".join(chunks)
+
+        for filename, payload_bytes in member_bytes.items():
+            buf = io.BytesIO(payload_bytes)
+            version = np.lib.format.read_magic(buf)
+            if version not in ((1, 0), (2, 0)):
+                raise ValueError()
+            reader = (
+                np.lib.format.read_array_header_1_0
+                if version == (1, 0)
+                else np.lib.format.read_array_header_2_0
+            )
+            shape, _, dtype = reader(buf, max_header_size=_GPU_MAX_NPY_HEADER_BYTES)
+            header_end = buf.tell()
+            if (
+                header_end > _GPU_MAX_NPY_HEADER_BYTES
+                or dtype.hasobject
+                or dtype.fields is not None
+                or not dtype.isnative
+                or any(type(dim) is not int or dim < 0 for dim in shape)
+                or math.prod(shape) * dtype.itemsize != len(payload_bytes) - header_end
+            ):
+                raise ValueError()
+            if filename == "bitstrings.npy":
+                if shape != (n_bs,) or dtype.kind != "U" or dtype.itemsize != 4 * width:
+                    raise ValueError()
+            elif filename == "probabilities.npy":
+                if shape != (n_bs,) or dtype != np.dtype("float64"):
+                    raise ValueError()
+
+        with np.load(io.BytesIO(artifact), allow_pickle=False) as arrays:
+            if set(arrays.files) != {"bitstrings", "probabilities"}:
+                raise ValueError()
+            arr_bitstrings = arrays["bitstrings"]
+            arr_probs = arrays["probabilities"]
+            if (
+                arr_bitstrings.shape != (n_bs,)
+                or arr_bitstrings.dtype.kind != "U"
+                or arr_bitstrings.tolist() != req_bitstrings
+            ):
+                raise ValueError()
+            if (
+                arr_probs.shape != (n_bs,)
+                or arr_probs.dtype != np.dtype("float64")
+                or not np.all(np.isfinite(arr_probs))
+                or np.any(arr_probs < 0.0)
+                or np.any(arr_probs > 1.001)
+            ):
+                raise ValueError()
+            summary_probs = np.asarray(summary_probs_raw, dtype=np.float64)
+            if summary_probs.shape != arr_probs.shape or not np.allclose(
+                summary_probs, arr_probs, rtol=1e-12, atol=1e-15
+            ):
+                raise ValueError()
+
+        return validated_telemetry
+    except (
+        ValueError,
+        TypeError,
+        KeyError,
+        IndexError,
+        AttributeError,
+        OverflowError,
+        zipfile.BadZipFile,
+        zlib.error,
+        EOFError,
+        UnicodeError,
+        RecursionError,
+    ):
+        raise ValueError("invalid_result: invalid GPU circuit callback") from None
+
+
 def enqueue(body,user,idempotency_key):
     physics = isinstance(body, NormalizedPhysicsRequest)
     if idempotency_key is not None and not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}",idempotency_key):
@@ -201,6 +424,42 @@ def enqueue(body,user,idempotency_key):
             raise HTTPException(503, 'Release maintenance: retry new submissions later', headers={'Retry-After': '60'})
 
         directory = settings.DATA / job_id
+        if not physics and body.engine == "qsim" and body.input_format in ("qasm2", "qasm3"):
+            gpu_cfg = settings.gpu_routing_config()
+            request_dict = body.model_dump()
+            classification = gpu_routing.classify_qasm(body.circuit, body.input_format)
+            tier_id = gpu_routing.select_qsim_tier(
+                request_dict,
+                classification,
+                gpu_enabled=gpu_cfg["enabled"],
+                enable_28q=False,
+                enable_30q=False,
+            )
+            if tier_id is not None:
+                if not gpu_cfg["cuda_config_valid"]:
+                    raise HTTPException(
+                        503,
+                        "GPU routing configuration unavailable; retry later",
+                        headers={"Retry-After": "60"},
+                    )
+                try:
+                    context = gpu_routing.make_gpu_execution_context(
+                        tier_id,
+                        classification,
+                        request_dict,
+                        image=gpu_cfg["cuda_worker_image"],
+                        native_sha256=gpu_cfg["cuda_native_sha256"],
+                        infra=gpu_cfg["infra"],
+                    )
+                except ValueError:
+                    raise HTTPException(
+                        503,
+                        "GPU routing configuration unavailable; retry later",
+                        headers={"Retry-After": "60"},
+                    ) from None
+
+        _reserve_gpu_spend(db, job_id, context, now)
+
         directory.mkdir(mode=0o700)
         # Only the controller reads this file; user tokens are never sent to compute pods.
         token_path=directory / "callback-token"
@@ -216,7 +475,7 @@ def enqueue(body,user,idempotency_key):
                     canonical_request(body) if physics else body.model_dump_json(), digest(token)))
         if key_hash:
             db.execute("INSERT INTO job_idempotency(owner,key_hash,request_hash,job_id,created) VALUES (?,?,?,?,?)",(user,key_hash,request_hash,job_id,now))
-        if physics:
+        if context is not None:
             db.execute('INSERT INTO job_dispatch(job_id,profile_json) VALUES(?,?)',
                        (job_id,json.dumps(context,sort_keys=True,separators=(',', ':'),allow_nan=False)))
     return JSONResponse(store.public(owned(job_id,user)),status_code=202,headers={'Location':'/api/jobs/'+job_id,'Idempotency-Replayed':'false'})
@@ -267,7 +526,7 @@ def capabilities(user=Depends(identity)):
     if qasm3_operations:
         formats['qasm3'] = qasm3_operations
     result = {'engines':{'clifft':{'version':'0.15.0','default':True},
-                       'qsim':{'version':'0.22.1','input_formats':formats,'max_qubits':26,'device':'CPU','precision':'single',
+                       'qsim':{'version':'0.22.1','input_formats':formats,'max_qubits':settings.qsim_max_qubits(),'device':'CPU','precision':'single',
                                'importer': {'name': 'cirq', 'version': '1.7.0'},
                                'sampling': {'enabled': sampling, 'result_schema': 'qasm-samples/1' if sampling else None,
                                             'classical_registers': sampling, 'measurement': sampling,
@@ -377,15 +636,53 @@ def input_job(job_id: str, authorization: str = Header(default=""),
         if context.get('version') == 1 and not execution_protocol:
             return request
         return {'request':request,'execution_context':context}
+    with store.connect() as db:
+        dispatch = db.execute('SELECT profile_json FROM job_dispatch WHERE job_id=?', (job_id,)).fetchone()
+    if dispatch is not None and dispatch['profile_json'] is not None:
+        try:
+            raw_context = json.loads(dispatch['profile_json'])
+        except ValueError:
+            raise HTTPException(503, 'GPU execution context unavailable') from None
+        if gpu_routing.is_gpu_circuit_context(raw_context):
+            if execution_protocol != '2':
+                raise HTTPException(400, 'GPU execution context requires X-WQSIM-Execution-Context: 2')
+            try:
+                context = gpu_routing.validate_gpu_execution_context(raw_context, request)
+            except ValueError:
+                raise HTTPException(503, 'GPU execution context unavailable') from None
+            return {'request': request, 'execution_context': context}
+        raise HTTPException(503, 'Execution context unavailable')
     return request
 
 
 @app.post("/internal/jobs/{job_id}")
 def complete(job_id: str, body: Completion, authorization: str = Header(default="")):
     accepted = callback_job(job_id, authorization)
+    if body.status == "RUNNING" and body.telemetry is not None:
+        raise HTTPException(422, "Telemetry is not accepted on RUNNING callbacks")
     if body.summary is not None and len(json.dumps(body.summary).encode()) > 2 * 1024 * 1024:
         raise HTTPException(422, "Result summary too large")
+    accepted_request = json.loads(accepted['request'])
+    is_physics = accepted_request.get('engine') in ('lindblad', 'scqubits', 'josim')
+    raw_profile = None
+    if not is_physics:
+        with store.connect() as db:
+            dispatch = db.execute('SELECT profile_json FROM job_dispatch WHERE job_id=?', (job_id,)).fetchone()
+            raw_profile = dispatch['profile_json'] if dispatch is not None else None
+    gpu_context = None
+    is_gpu = False
+    if not is_physics and raw_profile is not None:
+        try:
+            parsed_profile = json.loads(raw_profile)
+        except ValueError:
+            parsed_profile = None
+        if gpu_routing.is_gpu_circuit_context(parsed_profile):
+            is_gpu = True
+            gpu_context = parsed_profile
+    if not is_gpu and body.telemetry is not None:
+        raise HTTPException(422, "Telemetry is only accepted for GPU circuit jobs")
     artifact = None
+    validated_telemetry = None
     if body.status == "SUCCEEDED":
         if not body.artifact or body.summary is None:
             raise HTTPException(422, "Success requires results")
@@ -399,20 +696,37 @@ def complete(job_id: str, body: Completion, authorization: str = Header(default=
             if accepted['status'] == body.status:
                 return {'status':accepted['status']}
             raise HTTPException(409,'Job has ended')
-        physics_request = json.loads(accepted['request'])
-        if physics_request.get('engine') in ('lindblad','scqubits','josim'):
+        if is_physics:
             try:
                 with store.connect() as db:
                     context = json.loads(db.execute('SELECT profile_json FROM job_dispatch WHERE job_id=?',(job_id,)).fetchone()[0])
                 if context.get('version') == 1:
                     # A legacy context can be upgraded for validation only if its exact plan still exists.
-                    plan = normalize_physics_submission(physics_request).request.admission_plan()
+                    plan = normalize_physics_submission(accepted_request).request.admission_plan()
                     validate_execution_context(context,plan,expected_profile=settings._certified_physics_profiles['worker'])
                     context = {**context,'result_plan':asdict(plan.result),
                                'native_identity':make_execution_context(plan,context['worker_profile'])['native_identity']}
-                validate_physics_callback(artifact,body.summary,physics_request,context)
+                validate_physics_callback(artifact,body.summary,accepted_request,context)
             except (ValueError,TypeError,KeyError,IndexError):
                 raise HTTPException(422,'Invalid physics result contract') from None
+        elif is_gpu:
+            try:
+                validated_telemetry = _validate_gpu_circuit_callback(body, artifact, accepted_request, gpu_context)
+            except ValueError:
+                raise HTTPException(422, 'Invalid GPU circuit result contract') from None
+        elif raw_profile is not None:
+            raise HTTPException(422, 'Invalid execution context')
+    elif is_gpu:
+        if accepted['status'] in settings.TERMINAL:
+            if accepted['status'] == body.status:
+                return {'status': accepted['status']}
+            raise HTTPException(409, 'Job has ended')
+        try:
+            validated_telemetry = _validate_gpu_circuit_callback(body, None, accepted_request, gpu_context)
+        except ValueError:
+            raise HTTPException(422, 'Invalid GPU circuit callback') from None
+    elif not is_physics and raw_profile is not None and accepted['status'] not in settings.TERMINAL:
+        raise HTTPException(422, 'Invalid execution context')
     with store.connect() as db:
         db.execute("BEGIN IMMEDIATE")
         row = db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
@@ -431,6 +745,9 @@ def complete(job_id: str, body: Completion, authorization: str = Header(default=
             temp.replace(dest)
         db.execute("UPDATE jobs SET status=?, updated=?, error=?, summary=? WHERE id=?",
                    (body.status, time.time(), body.error, json.dumps(body.summary) if body.summary else None, job_id))
+        if validated_telemetry is not None:
+            db.execute("UPDATE job_dispatch SET gpu_telemetry_json=? WHERE job_id=?",
+                       (json.dumps(validated_telemetry, sort_keys=True, separators=(",", ":"), allow_nan=False), job_id))
     return {"status": body.status}
 
 

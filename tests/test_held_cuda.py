@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from qsim import held_cuda
+from qsim import gpu_routing, held_cuda
 
 IMAGE = 'registry.example.invalid/worker@sha256:' + 'a' * 64
 NATIVE = 'b' * 64
@@ -58,7 +58,9 @@ def test_both_cuda_paths_submit_unordered_compatible_accelerators():
         'infra': 'k8s/context', 'cpus': 2, 'memory': 16, 'use_spot': False,
         'image_id': 'docker:' + IMAGE,
     }
-    expected = {('V100', 1), ('RTX3060', 1), ('RTX5060TI', 1), ('RTX5080', 1)}
+    assert held_cuda.PROFILE['accelerators'] == list(gpu_routing.INTERNAL_26Q_ACCELERATORS)
+    assert 'V100' not in held_cuda.PROFILE['accelerators']
+    expected = {('RTX3060', 1), ('RTX5060TI', 1), ('RTX5080', 1)}
     task = sky.Task.from_yaml_config(deepcopy(config))
     assert isinstance(task.resources, set)
     assert {next(iter(resource.accelerators.items())) for resource in task.resources} == expected

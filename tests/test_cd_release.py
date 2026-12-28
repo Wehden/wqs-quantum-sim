@@ -8,6 +8,26 @@ import pytest
 from tools.cd import release
 
 SHA = 'a' * 40
+WORKER_IMAGE = 'registry.example.invalid/worker@sha256:' + 'b' * 64
+CUDA_IMAGE = 'registry.example.invalid/worker-qsim-cuda@sha256:' + 'b' * 64
+NATIVE_SHA = 'd' * 64
+
+
+def sample_gpu_telemetry(native_sha=NATIVE_SHA):
+    return {
+        'tier_id': 'qsim-gpu-26q-v1',
+        'native_module': 'qsimcirq.qsim_cuda',
+        'native_sha256': native_sha,
+        'accelerator_model': 'NVIDIA GeForce RTX 5080',
+        'compute_capability': 12.0,
+        'vram_total_mib': 16303.0,
+        'vram_free_before_mib': 15200.0,
+        'vram_free_after_mib': 15100.0,
+        'rss_peak_kib': 512000,
+        'compile_seconds': 0.25,
+        'execution_seconds': 0.85,
+        'elapsed_seconds': 1.15,
+    }
 
 
 def event(**changes):
@@ -29,26 +49,101 @@ def config(tmp_path):
             'required_secrets': [{'name': 'example-credentials', 'keys': ['token']}]}
 
 
-def evidence():
-    image='registry.example.invalid/worker@sha256:'+'b'*64
-    result={'schema':2,'matrix':'cpu-physics-v1','gpu_cells':[],'sha':SHA,'worker_image':image,
-            'roles_healthy':sorted(release.ROLES),'controller_progress':True,
-            'cases':{name:True for name in release.SMOKE_CASES},'jobs':{}}
+def cpu_evidence():
+    image = WORKER_IMAGE
+    result = {'schema': 2, 'matrix': 'cpu-physics-v1', 'gpu_cells': [], 'sha': SHA, 'worker_image': image,
+              'roles_healthy': sorted(release.ROLES), 'controller_progress': True,
+              'cases': {name: True for name in release.SMOKE_CASES}, 'jobs': {}}
     from qsim.release_probe import release_cases
-    for i,(name,body) in enumerate(release_cases().items(),1):
-        body=body or {'engine':'lindblad','operation':'spectrum'}
-        physics=name not in release.CIRCUIT_CASES
-        result['jobs'][name]={'id':f'{i:032x}','owner':'verifier','source_sha':SHA,
-            'engine':body['engine'],'operation':body['operation'],'request_sha256':'c'*64,
-            'result_sha256':'d'*64,'worker_image':image,'profile_id':'physics-cpu-v1' if physics else 'circuit',
-            'context_sha256':'e'*64 if physics else None,'cleaned':True,'mathematics_verified':True,
-            'cluster':'qs-'+'0'*20,'native_job_id':i,'native_status':'SUCCEEDED',
-            'allocation':{'worker_image':image,'cpus':2.,'memory_gib':4.,'backend':'cpu'}}
+    for i, (name, body) in enumerate(release_cases(include_gpu=False).items(), 1):
+        body = body or {'engine': 'lindblad', 'operation': 'spectrum'}
+        physics = name not in release.CIRCUIT_CASES
+        result['jobs'][name] = {'id': f'{i:032x}', 'owner': 'verifier', 'source_sha': SHA,
+            'engine': body['engine'], 'operation': body['operation'], 'request_sha256': 'c' * 64,
+            'result_sha256': 'd' * 64, 'worker_image': image, 'profile_id': 'physics-cpu-v1' if physics else 'circuit',
+            'context_sha256': 'e' * 64 if physics else None, 'cleaned': True, 'mathematics_verified': True,
+            'cluster': 'qs-' + '0' * 20, 'native_job_id': i, 'native_status': 'SUCCEEDED',
+            'allocation': {'worker_image': image, 'cpus': 2., 'memory_gib': 4., 'backend': 'cpu'}}
     return result
 
 
-def bundle(tmp_path, cuda=False):
-    for target in (*release.TARGETS, release.CUDA_TARGET) if cuda else release.TARGETS:
+def evidence(scope='f' * 64, managed_cpu=False):
+    from qsim.controller import managed_job_name
+    from qsim.release_probe import release_cases
+
+    result = {
+        'schema': 4,
+        'matrix': 'cpu-physics-gpu-v1',
+        'gpu_cells': sorted(release.GPU_CASES),
+        'sha': SHA,
+        'worker_image': WORKER_IMAGE,
+        'cuda_worker_image': CUDA_IMAGE,
+        'cuda_native_sha': NATIVE_SHA,
+        'roles_healthy': sorted(release.ROLES),
+        'controller_progress': True,
+        'public_redaction_verified': True,
+        'cases': {name: True for name in (release.SMOKE_CASES | release.GPU_CASES)},
+        'jobs': {},
+    }
+    for i, (name, body) in enumerate(release_cases(include_gpu=True).items(), 1):
+        body = body or {'engine': 'lindblad', 'operation': 'spectrum'}
+        gpu_case = name in release.GPU_CASES
+        physics = name in release.PHYSICS_CASES
+        identifier = f'{i:032x}'
+        if gpu_case:
+            result['jobs'][name] = {
+                'id': identifier, 'owner': 'verifier', 'source_sha': SHA,
+                'engine': 'qsim', 'operation': 'basis_probabilities',
+                'request_sha256': 'c' * 64, 'result_sha256': 'd' * 64,
+                'worker_image': CUDA_IMAGE, 'profile_id': 'qsim-gpu-26q-v1',
+                'context_sha256': 'e' * 64, 'cleaned': True, 'mathematics_verified': True,
+                'execution_mode': 'managed', 'managed_id': i, 'managed_scope': scope,
+                'managed_name': managed_job_name(scope, identifier, 'verifier'),
+                'native_status': 'SUCCEEDED', 'terminal_at': 5, 'retired_at': 6,
+                'allocation': {
+                    'worker_image': CUDA_IMAGE,
+                    'runtime_digest': CUDA_IMAGE.rsplit('@', 1)[1],
+                    'pod_uid': f'gpu-pod-{i}', 'hostname': 'worker-gpu',
+                    'cluster': f'test-owned-cluster-{i}', 'observed_at': 4,
+                    'cpus': 2., 'memory_bytes': 16_000_000_000,
+                    'storage_bytes': 30_000_000_000, 'gpus': 1, 'backend': 'cuda',
+                },
+                'gpu_telemetry': sample_gpu_telemetry(),
+            }
+        elif managed_cpu:
+            result['jobs'][name] = {
+                'id': identifier, 'owner': 'verifier', 'source_sha': SHA,
+                'engine': body['engine'], 'operation': body['operation'],
+                'request_sha256': 'c' * 64, 'result_sha256': 'd' * 64,
+                'worker_image': WORKER_IMAGE, 'profile_id': 'physics-cpu-v1' if physics else 'circuit',
+                'context_sha256': 'e' * 64 if physics else None, 'cleaned': True, 'mathematics_verified': True,
+                'execution_mode': 'managed', 'managed_id': i, 'managed_scope': scope,
+                'managed_name': managed_job_name(scope, identifier, 'verifier'),
+                'native_status': 'SUCCEEDED', 'terminal_at': 5, 'retired_at': 6,
+                'allocation': {
+                    'worker_image': WORKER_IMAGE,
+                    'runtime_digest': WORKER_IMAGE.rsplit('@', 1)[1],
+                    'pod_uid': f'test-{i}', 'hostname': 'worker',
+                    'cluster': f'test-owned-cluster-{i}', 'observed_at': 4,
+                    'cpus': 2., 'memory_bytes': 4_000_000_000,
+                    'storage_bytes': 0, 'gpus': 0, 'backend': 'cpu',
+                },
+            }
+        else:
+            result['jobs'][name] = {
+                'id': identifier, 'owner': 'verifier', 'source_sha': SHA,
+                'engine': body['engine'], 'operation': body['operation'],
+                'request_sha256': 'c' * 64, 'result_sha256': 'd' * 64,
+                'worker_image': WORKER_IMAGE, 'profile_id': 'physics-cpu-v1' if physics else 'circuit',
+                'context_sha256': 'e' * 64 if physics else None, 'cleaned': True, 'mathematics_verified': True,
+                'cluster': 'qs-' + '0' * 20, 'native_job_id': i, 'native_status': 'SUCCEEDED',
+                'allocation': {'worker_image': WORKER_IMAGE, 'cpus': 2., 'memory_gib': 4., 'backend': 'cpu'},
+            }
+    return result
+
+
+def bundle(tmp_path, cuda=True):
+    for target in release.ALL_TARGETS if cuda else release.TARGETS:
         image = 'wqs-release-ci:' + target + '-' + SHA
         cfg = {'os': 'linux', 'architecture': 'amd64', 'rootfs': {'type': 'layers', 'diff_ids': ['sha256:'+'c'*64]},
                'config': {'Labels': {'org.opencontainers.image.revision': SHA}, 'Cmd': ['test']}}
@@ -88,7 +183,7 @@ def test_main_gate_uses_workflow_path_instead_of_display_title(monkeypatch, titl
 
 def test_bundle_rejects_changed_archive_and_source(tmp_path):
     root = bundle(tmp_path)
-    assert set(release.validate_bundle(root, SHA)) == set(release.TARGETS)
+    assert set(release.validate_bundle(root, SHA)) == set(release.ALL_TARGETS)
     with pytest.raises(ValueError):
         release.validate_bundle(root, 'b'*40)
     (root/'api.tar').write_bytes(b'tampered')
@@ -99,7 +194,9 @@ def test_bundle_rejects_changed_archive_and_source(tmp_path):
 def test_acceptance_requires_all_engines_and_exact_sha():
     release.verify_acceptance(evidence(), SHA)
     for modify in (lambda x: x['cases'].pop('aer_qasm3_sample'),
+                   lambda x: x['cases'].pop('qsim_qasm3_26q_gpu_probability'),
                    lambda x: x.update(sha='b'*40), lambda x: x.update(controller_progress=False),
+                   lambda x: x.update(public_redaction_verified=False),
                    lambda x: x['cases'].update(qsim_qasm2_sample=False)):
         value = evidence(); modify(value)
         with pytest.raises(ValueError):
@@ -132,7 +229,7 @@ class Fake(release.Deployer):
     def capture(self):
         return {role: {'image': 'old'} for role in release.ROLES}
 
-    def apply(self, role, images, sha):
+    def apply(self, role, images, sha, *, cuda_native_sha=None):
         self.calls.append(role)
         if role == self.failure: raise RuntimeError('rollout failed')
 
@@ -229,13 +326,22 @@ def test_controller_patch_updates_worker_without_replacing_other_config(tmp_path
     deploy = release.Deployer(config(tmp_path))
     calls = []
     monkeypatch.setattr(deploy, 'kube', lambda *a, **kw: calls.append(a))
-    deploy.apply('controller', {'controller': 'controller-digest', 'worker': 'worker-digest'}, SHA)
+    deploy.apply(
+        'controller',
+        {'controller': 'controller-digest', 'worker': 'worker-digest', release.CUDA_TARGET: CUDA_IMAGE},
+        SHA,
+        cuda_native_sha=NATIVE_SHA,
+    )
     patch = json.loads(calls[0][-1])
     container = patch['spec']['template']['spec']['containers'][0]
     assert container == {'name': 'controller', 'image': 'controller-digest',
-                         'env': [{'name': 'QSIM_WORKER_IMAGE', 'value': 'worker-digest', 'valueFrom': None}]}
+                         'env': [{'name': 'QSIM_WORKER_IMAGE', 'value': 'worker-digest', 'valueFrom': None},
+                                 {'name': 'QSIM_CUDA_WORKER_IMAGE', 'value': CUDA_IMAGE, 'valueFrom': None},
+                                 {'name': 'QSIM_CUDA_NATIVE_SHA256', 'value': NATIVE_SHA, 'valueFrom': None}]}
     assert 'replicas' not in patch['spec']
     assert calls[1][:2] == ('rollout', 'status')
+    with pytest.raises(ValueError, match='CUDA native'):
+        deploy.apply('controller', {'controller': 'c', 'worker': 'w', release.CUDA_TARGET: CUDA_IMAGE}, SHA)
 
 
 def test_loaded_content_uses_portable_config_and_layer_identity(tmp_path):
@@ -268,18 +374,30 @@ def test_controller_strategy_is_checked_in_preflight(tmp_path, monkeypatch, stra
 
 def test_record_creates_fixed_tag_and_safe_notes_with_installed_gh_flags(tmp_path, monkeypatch):
     cfg = config(tmp_path); Path(cfg['state_dir']).mkdir()
-    receipt = {'sha': SHA, 'status': 'verified', 'acceptance': evidence(), 'ci_run': '123',
-               'images': {'api': 'private-inventory-must-not-leak'}}
-    (Path(cfg['state_dir'])/(SHA+'.json')).write_text(json.dumps(receipt))
-    calls = []
-    def command(args, *a, **kw):
-        calls.append(args)
-        return '[]' if 'matching-refs' in args[-1] else ''
-    monkeypatch.setattr(release, 'run', command)
-    release.publish_version(cfg, SHA, 'v0.1.0')
-    assert any('sha='+SHA in args and 'ref=refs/tags/v0.1.0' in args for args in calls)
-    assert not any('--slurp' in args for args in calls)
-    assert 'private-inventory' not in str(calls)
+    for schema_label, acc, expected_note in (
+        ('schema1', {'sha': SHA, 'roles_healthy': sorted(release.ROLES), 'controller_progress': True,
+                     'cases': {name: True for name in release.CIRCUIT_CASES}},
+         'Historical circuit-only acceptance'),
+        ('schema2', cpu_evidence(), 'Circuit and CPU physics matrices passed live acceptance.'),
+        ('schema4', evidence(), 'Circuit, CPU physics, and GPU routing matrices passed live acceptance.'),
+    ):
+        receipt = {'sha': SHA, 'status': 'verified', 'acceptance': acc, 'ci_run': '123',
+                   'images': {'api': 'private-inventory-must-not-leak'}}
+        (Path(cfg['state_dir'])/(SHA+'.json')).write_text(json.dumps(receipt))
+        calls = []
+        def command(args, *a, **kw):
+            calls.append(args)
+            return '[]' if 'matching-refs' in args[-1] else ''
+        monkeypatch.setattr(release, 'run', command)
+        release.publish_version(cfg, SHA, 'v0.1.0')
+        assert any('sha='+SHA in args and 'ref=refs/tags/v0.1.0' in args for args in calls), schema_label
+        assert not any('--slurp' in args for args in calls)
+        assert 'private-inventory' not in str(calls)
+        release_call = next(args for args in calls if 'repos/' + release.REPOSITORY + '/releases' in args and '--method' in args)
+        body_arg = next(arg for arg in release_call if arg.startswith('body='))
+        assert expected_note in body_arg, schema_label
+        if schema_label == 'schema4':
+            assert 'Historical circuit-only' not in body_arg
 
 
 @pytest.mark.parametrize('failure', [None, 'load', 'content', 'tag', 'push', 'digest'])
@@ -522,21 +640,26 @@ def test_physics_promotion_rejects_historical_circuit_receipt():
     historical={'sha':SHA,'roles_healthy':sorted(release.ROLES),'controller_progress':True,
                 'cases':{name:True for name in release.CIRCUIT_CASES}}
     with pytest.raises(ValueError):release.verify_acceptance(historical,SHA)
-    release.verify_acceptance(historical,SHA,require_physics=False)
+    release.verify_acceptance(historical,SHA,require_physics=False,require_gpu=False)
+    with pytest.raises(ValueError):release.verify_acceptance(cpu_evidence(),SHA)
+    release.verify_acceptance(cpu_evidence(),SHA,require_gpu=False)
 
 
 def test_physics_contract_inventory_has_all_operation_families():
     from qsim.release_probe import release_cases
+    cpu_inventory=release_cases(include_gpu=False)
+    assert len(cpu_inventory)==21
+    assert release.CIRCUIT_CASES < set(cpu_inventory)
+    assert set(cpu_inventory)==release.SMOKE_CASES
     inventory=release_cases()
-    assert len(inventory)==21
-    assert release.CIRCUIT_CASES < set(inventory)
-    assert set(inventory)==release.SMOKE_CASES
+    assert len(inventory)==22
+    assert set(inventory)==release.SMOKE_CASES | release.GPU_CASES
     assert inventory['scqubits_export_lindblad'] is None
     assert len({(b['operation'],b.get('solver')) for b in inventory.values()
                 if b and b['engine']=='lindblad'})==7
 
 
-@pytest.mark.parametrize('member',sorted(release.SMOKE_CASES))
+@pytest.mark.parametrize('member',sorted(release.SMOKE_CASES | release.GPU_CASES))
 def test_missing_or_false_matrix_member_cannot_promote(member):
     for section in ('cases','jobs'):
         value=evidence();value[section].pop(member)
@@ -557,9 +680,9 @@ def test_wrong_physics_evidence_retains_promotion_gate(field,value):
 
 
 def test_unknown_receipt_matrix_gpu_and_duplicate_native_identity_fail():
-    import copy
     for mutate in (lambda r:r.update(schema=3),lambda r:r.update(schema=True),
                    lambda r:r.update(matrix='other'),lambda r:r.update(gpu_cells=['unproven']),
+                   lambda r:r.update(gpu_cells=[]),
                    lambda r:r['cases'].update(extra=True),
                    lambda r:r['jobs']['lindblad_spectrum'].update(id=r['jobs']['josim_sfq']['id']),
                    lambda r:r['jobs']['lindblad_spectrum'].update(native_job_id=r['jobs']['josim_sfq']['native_job_id'])):
@@ -606,11 +729,15 @@ def test_consistently_wrong_receipt_owner_is_rejected_at_deployment_boundary():
 def test_api_candidate_patch_stages_physics_without_replacing_other_configuration(tmp_path,monkeypatch):
     deploy=release.Deployer(config(tmp_path));calls=[]
     monkeypatch.setattr(deploy,'kube',lambda *a,**kw:calls.append(a))
-    deploy.apply('api',{'api':'candidate-digest','worker':'candidate-worker-digest'},SHA)
+    deploy.apply('api',{'api':'candidate-digest','worker':'candidate-worker-digest',
+                        release.CUDA_TARGET:CUDA_IMAGE},SHA,cuda_native_sha=NATIVE_SHA)
     patch=json.loads(calls[0][-1]);container=patch['spec']['template']['spec']['containers'][0]
     assert container=={'name':'api','image':'candidate-digest',
         'env':[{'name':'QSIM_PHYSICS_ENABLED','value':'1','valueFrom':None},
-               {'name':'QSIM_WORKER_IMAGE','value':'candidate-worker-digest','valueFrom':None}]}
+               {'name':'QSIM_WORKER_IMAGE','value':'candidate-worker-digest','valueFrom':None},
+               {'name':'QSIM_CUDA_WORKER_IMAGE','value':CUDA_IMAGE,'valueFrom':None},
+               {'name':'QSIM_CUDA_NATIVE_SHA256','value':NATIVE_SHA,'valueFrom':None},
+               {'name':'QSIM_GPU_ROUTING_ENABLED','value':'1','valueFrom':None}]}
     assert 'replicas' not in patch['spec'] and 'volumes' not in patch['spec']['template']['spec']
 
 
@@ -620,7 +747,8 @@ def test_fresh_api_process_admits_all_physics_with_patched_candidate_image(tmp_p
     deploy=release.Deployer(config(tmp_path));calls=[]
     monkeypatch.setattr(deploy,'kube',lambda *args,**kw:calls.append(args))
     image='registry.example.invalid/candidate@sha256:'+'b'*64
-    deploy.apply('api',{'api':'candidate-api','worker':image},SHA)
+    deploy.apply('api',{'api':'candidate-api','worker':image,release.CUDA_TARGET:CUDA_IMAGE},
+                 SHA,cuda_native_sha=NATIVE_SHA)
     container=json.loads(calls[0][-1])['spec']['template']['spec']['containers'][0]
     env={'PATH':os.environ['PATH'],'QSIM_DATA':str(tmp_path/'api-data'),
          'QSIM_TOKEN_FILE':str(tmp_path/'api-data/users.json'),
@@ -634,7 +762,7 @@ from qsim import settings,store
 from qsim.api import app
 from qsim.auth import digest
 from qsim.release_probe import release_cases
-expected=sys.argv[1]
+expected,expected_cuda,expected_sha=sys.argv[1:4]
 settings.DATA.mkdir()
 settings.TOKEN_FILE.write_text(json.dumps([{'id':'smoke','active':True,'sha256':digest('synthetic-api-key')}]))
 with TestClient(app) as client:
@@ -647,31 +775,68 @@ with TestClient(app) as client:
             context=json.loads(db.execute('SELECT profile_json FROM job_dispatch WHERE job_id=?',
                 (response.json()['id'],)).fetchone()[0])
         assert context['worker_profile']['image']==expected
+    gpu_body=release_cases()['qsim_qasm3_26q_gpu_probability']
+    response=client.post('/api/jobs',json=gpu_body,
+        headers={'Authorization':'Bearer synthetic-api-key','Idempotency-Key':'gpu-26q'})
+    assert response.status_code==202,response.text
+    with store.connect() as db:
+        context=json.loads(db.execute('SELECT profile_json FROM job_dispatch WHERE job_id=?',
+            (response.json()['id'],)).fetchone()[0])
+    assert context['kind']=='qsim-gpu'
+    assert context['worker_profile']['image']==expected_cuda
+    assert context['worker_profile']['native_sha256']==expected_sha
 '''
-    completed=subprocess.run([sys.executable,'-c',code,image],env=env,capture_output=True,text=True,timeout=30)
+    completed=subprocess.run([sys.executable,'-c',code,image,CUDA_IMAGE,NATIVE_SHA],
+                             env=env,capture_output=True,text=True,timeout=30)
     assert completed.returncode==0,completed.stderr
 
 
 def test_capture_preserves_api_worker_image_for_recovery(tmp_path,monkeypatch):
     deploy=release.Deployer(config(tmp_path))
     image='registry.example.invalid/prior@sha256:'+'c'*64
+    prior_cuda='registry.example.invalid/prior-cuda@sha256:'+'e'*64
+    prior_sha='f'*64
     def kube(*args,**kwargs):
         role=args[2]
+        env=[{'name':'QSIM_WORKER_IMAGE','value':image},
+             {'name':'QSIM_CUDA_WORKER_IMAGE','value':prior_cuda},
+             {'name':'QSIM_CUDA_NATIVE_SHA256','value':prior_sha}]
+        if role=='api':
+            env += [{'name':'QSIM_PHYSICS_ENABLED','value':'0'},
+                    {'name':'QSIM_GPU_ROUTING_ENABLED','value':'1'},
+                    {'name':'QSIM_GPU_28Q_ENABLED','value':'0'}]
         return json.dumps({'spec':{'replicas':1,'strategy':{'type':'Recreate'},'template':{'spec':{'containers':[
-            {'name':role,'image':'prior-role','env':[{'name':'QSIM_WORKER_IMAGE','value':image},
-                {'name':'QSIM_PHYSICS_ENABLED','value':'0'}]}]}}}})
+            {'name':role,'image':'prior-role','env':env}]}}}})
     monkeypatch.setattr(deploy,'kube',kube)
-    assert deploy.capture()['api']=={'image':'prior-role','worker_image':image,'physics_enabled':'0'}
+    captured=deploy.capture()
+    assert captured['api']=={
+        'image':'prior-role',
+        'physics_enabled':'0',
+        'gpu_routing_enabled':'1',
+        'worker_image':image,
+        'cuda_worker_image':prior_cuda,
+        'cuda_native_sha256':prior_sha,
+        'gpu_env':{
+            'QSIM_CUDA_NATIVE_SHA256':prior_sha,
+            'QSIM_CUDA_WORKER_IMAGE':prior_cuda,
+            'QSIM_GPU_28Q_ENABLED':'0',
+            'QSIM_GPU_ROUTING_ENABLED':'1',
+        },
+    }
+    assert captured['controller']['gpu_env']=={
+        'QSIM_CUDA_NATIVE_SHA256':prior_sha,
+        'QSIM_CUDA_WORKER_IMAGE':prior_cuda,
+    }
 
 
 def test_held_cuda_acceptance_requires_opt_in_artifact_identity(tmp_path):
-    root = bundle(tmp_path)
-    with pytest.raises(ValueError, match='release mode'):
-        release.validate_bundle(root, SHA, cuda_canary=True)
-    bundle(root, cuda=True)
+    root = bundle(tmp_path, cuda=False)
     with pytest.raises(ValueError, match='release mode'):
         release.validate_bundle(root, SHA)
-    assert release.validate_bundle(root, SHA, cuda_canary=True)[release.CUDA_TARGET]['native_sha256'] == 'd'*64
+    bundle(root, cuda=True)
+    with pytest.raises(ValueError, match='release mode'):
+        release.validate_bundle(root, SHA, cuda_canary=False)
+    assert release.validate_bundle(root, SHA)[release.CUDA_TARGET]['native_sha256'] == NATIVE_SHA
 
 
 @pytest.mark.parametrize('failure', [None, 'backup', 'cuda'])
@@ -735,7 +900,7 @@ def test_stale_cuda_preflight_cannot_open_a_release_hold(tmp_path, services):
 def test_managed_versioned_receipt_checks_image_allocation_and_unique_pod():
     from qsim.controller import managed_job_name
 
-    receipt = evidence()
+    receipt = cpu_evidence()
     receipt['schema'] = 3
     scope = 'a' * 64
     for i, case in enumerate(('clifft_stim', 'qsim_qasm2_sample'), 1):
@@ -747,33 +912,151 @@ def test_managed_versioned_receipt_checks_image_allocation_and_unique_pod():
         job['allocation'].update(pod_uid=f'test-{i}', hostname='worker', cluster=f'test-owned-cluster-{i}',
                                  observed_at=4, memory_bytes=4_000_000_000, storage_bytes=0, gpus=0,
                                  runtime_digest=receipt['worker_image'].rsplit('@', 1)[1])
-    release.verify_acceptance(receipt, SHA)
+    release.verify_acceptance(receipt, SHA, require_gpu=False)
     for field, value in (('runtime_digest', None), ('memory_bytes', 3_999_999_999), ('pod_uid', 'test-2')):
         changed = copy.deepcopy(receipt)
         changed['jobs']['clifft_stim']['allocation'][field] = value
         with pytest.raises(ValueError):
-            release.verify_acceptance(changed, SHA)
+            release.verify_acceptance(changed, SHA, require_gpu=False)
     changed = copy.deepcopy(receipt)
     changed['jobs']['clifft_stim']['retired_at'] = 5
     with pytest.raises(ValueError):
-        release.verify_acceptance(changed, SHA)
+        release.verify_acceptance(changed, SHA, require_gpu=False)
 
 
 def managed_evidence(scope='f' * 64):
-    from qsim.controller import managed_job_name
+    return evidence(scope=scope, managed_cpu=True)
 
-    result = evidence()
-    result['schema'] = 3
-    image = result['worker_image']
-    for i, job in enumerate(result['jobs'].values(), 1):
-        job.pop('cluster')
-        job.pop('native_job_id')
-        job.update(execution_mode='managed', managed_id=i, managed_scope=scope,
-                   managed_name=managed_job_name(scope, job['id'], job['owner']), terminal_at=5, retired_at=6)
-        job['allocation'].update(pod_uid=f'test-{i}', hostname='worker', cluster=f'test-owned-cluster-{i}',
-                                 observed_at=4, memory_bytes=4_000_000_000, storage_bytes=0, gpus=0,
-                                 runtime_digest=image.rsplit('@', 1)[1])
-    return result
+
+@pytest.mark.parametrize('mutation', [
+    'wrong-cuda-image', 'wrong-runtime-digest', 'wrong-native-sha', 'gpu-0', 'gpu-2', 'gpu-bool',
+    'cpu-gpu-1', 'low-memory', 'low-storage', 'unretired-pod', 'missing-telemetry', 'v100-model',
+    'uuid-model', 'pci-model', 'sm-7', 'bool-cc', 'wrong-native-module', 'legacy-gpu',
+    'cpu-telemetry', 'redaction-false', 'cloud-disallowed',
+])
+def test_schema4_gpu_acceptance_negative_checks(mutation):
+    receipt = evidence(managed_cpu=True)
+    gpu_job = receipt['jobs']['qsim_qasm3_26q_gpu_probability']
+    cpu_job = receipt['jobs']['qsim_qasm3_probability']
+    if mutation == 'wrong-cuda-image':
+        wrong = 'registry.example.invalid/wrong-cuda@sha256:' + '9' * 64
+        gpu_job['worker_image'] = wrong
+        gpu_job['allocation']['worker_image'] = wrong
+    elif mutation == 'wrong-runtime-digest':
+        gpu_job['allocation']['runtime_digest'] = 'sha256:' + '9' * 64
+    elif mutation == 'wrong-native-sha':
+        gpu_job['gpu_telemetry']['native_sha256'] = '9' * 64
+    elif mutation == 'gpu-0':
+        gpu_job['allocation']['gpus'] = 0
+    elif mutation == 'gpu-2':
+        gpu_job['allocation']['gpus'] = 2
+    elif mutation == 'gpu-bool':
+        gpu_job['allocation']['gpus'] = True
+    elif mutation == 'cpu-gpu-1':
+        cpu_job['allocation']['gpus'] = 1
+    elif mutation == 'low-memory':
+        gpu_job['allocation']['memory_bytes'] = 15_999_999_999
+    elif mutation == 'low-storage':
+        gpu_job['allocation']['storage_bytes'] = 29_999_999_999
+    elif mutation == 'unretired-pod':
+        gpu_job['retired_at'] = gpu_job['terminal_at']
+    elif mutation == 'missing-telemetry':
+        gpu_job.pop('gpu_telemetry')
+    elif mutation == 'v100-model':
+        gpu_job['gpu_telemetry']['accelerator_model'] = 'Tesla V100-SXM2-16GB'
+    elif mutation == 'uuid-model':
+        gpu_job['gpu_telemetry']['accelerator_model'] = 'RTX 5080 GPU-deadbeef'
+    elif mutation == 'pci-model':
+        gpu_job['gpu_telemetry']['accelerator_model'] = 'RTX 5080 0000:01:00.0'
+    elif mutation == 'sm-7':
+        gpu_job['gpu_telemetry']['compute_capability'] = 7.0
+    elif mutation == 'bool-cc':
+        gpu_job['gpu_telemetry']['compute_capability'] = True
+    elif mutation == 'wrong-native-module':
+        gpu_job['gpu_telemetry']['native_module'] = 'qsimcirq.qsim_avx2'
+    elif mutation == 'legacy-gpu':
+        gpu_job['execution_mode'] = 'legacy'
+    elif mutation == 'cpu-telemetry':
+        cpu_job['gpu_telemetry'] = sample_gpu_telemetry()
+    elif mutation == 'redaction-false':
+        receipt['public_redaction_verified'] = False
+    elif mutation == 'cloud-disallowed':
+        gpu_job['allocation'] = {
+            'allocation_kind': 'cloud_managed', 'provider': 'runpod',
+            'cluster': gpu_job['allocation']['cluster'], 'worker_image': CUDA_IMAGE,
+            'gpus': 1, 'observed_at': 4, 'backend': 'cuda',
+        }
+    with pytest.raises(ValueError):
+        release.verify_acceptance(receipt, SHA, worker_image=WORKER_IMAGE,
+                                  cuda_worker_image=CUDA_IMAGE, cuda_native_sha=NATIVE_SHA)
+
+
+def test_verify_managed_receipt_cloud_branch():
+    from qsim.controller import managed_job_name
+    scope = 'a' * 64
+    job_id = '1' * 32
+    record = {
+        'managed_scope': scope,
+        'managed_name': managed_job_name(scope, job_id, 'verifier'),
+        'managed_id': 7,
+        'terminal_at': 5,
+        'retired_at': 6,
+        'allocation': {
+            'allocation_kind': 'cloud_managed', 'provider': 'runpod',
+            'cluster': 'wqs-runpod-7', 'worker_image': CUDA_IMAGE,
+            'gpus': 1, 'observed_at': 4,
+        },
+    }
+    with pytest.raises(ValueError):
+        release.verify_managed_receipt(record, CUDA_IMAGE, job_id, 'verifier', gpus=1, memory=16, storage=30)
+    assert release.verify_managed_receipt(
+        record, CUDA_IMAGE, job_id, 'verifier', gpus=1, memory=16, storage=30, allow_cloud=True
+    ) == (scope, 7)
+
+
+def test_same_sha_replay_verifies_schema4_cuda_identity(tmp_path, services):
+    deploy = Fake(config(tmp_path))
+    root = bundle(tmp_path, cuda=True)
+    receipt = deploy.deploy(root, SHA, '123')
+    assert receipt['status'] == 'verified'
+    assert set(receipt['images']) == set(release.ALL_TARGETS)
+    # Tampering stored schema or cuda_native_sha fails same-SHA replay.
+    ledger = Path(deploy.config['state_dir']) / 'deployment.json'
+    bad = copy.deepcopy(receipt)
+    bad['acceptance'] = cpu_evidence()
+    ledger.write_text(json.dumps(bad))
+    with pytest.raises(ValueError, match='Schema 4'):
+        deploy.deploy(root, SHA, '123')
+    bad = copy.deepcopy(receipt)
+    bad['images'][release.CUDA_TARGET] = 'registry.example.invalid/other-cuda@sha256:' + '1' * 64
+    ledger.write_text(json.dumps(bad))
+    with pytest.raises(ValueError):
+        deploy.deploy(root, SHA, '123')
+
+
+def test_rehearse_dispatch_backout_forwards_cuda_native_sha(tmp_path, monkeypatch):
+    deploy = release.Deployer(config(tmp_path))
+    deploy.managed_instance = 'wqs-test'
+    scope = 'f' * 64
+    monkeypatch.setattr(deploy, 'control', lambda action, sha: {
+        'protocol': 1, 'release': sha, 'pending': 0, 'smoke_owner': '',
+    })
+    monkeypatch.setattr(deploy, 'verify_dispatch', lambda: scope)
+    patched = []
+    def fake_kube(*args, **kwargs):
+        if args and args[0] == 'patch':
+            patched.append(json.loads(args[-1]))
+        return ''
+    monkeypatch.setattr(deploy, 'kube', fake_kube)
+    images = {'controller': 'ctrl-digest', 'worker': WORKER_IMAGE, release.CUDA_TARGET: CUDA_IMAGE}
+    result = deploy.rehearse_dispatch_backout(SHA, images, scope, cuda_native_sha=NATIVE_SHA)
+    assert result == {'legacy_route_verified': True, 'managed_route_restored': True, 'scope': scope}
+    assert len(patched) == 2
+    for patch, expected_mode in zip(patched, ('legacy', 'managed')):
+        env = {item['name']: item['value'] for item in patch['spec']['template']['spec']['containers'][0]['env']}
+        assert env['QSIM_DISPATCH_MODE'] == expected_mode
+        assert env['QSIM_CUDA_WORKER_IMAGE'] == CUDA_IMAGE
+        assert env['QSIM_CUDA_NATIVE_SHA256'] == NATIVE_SHA
 
 
 @pytest.mark.parametrize('scenario', ['success', 'legacy', 'foreign-scope', 'backout-failure'])

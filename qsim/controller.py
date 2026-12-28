@@ -14,7 +14,7 @@ from collections import OrderedDict, defaultdict
 from pathlib import Path
 from threading import Lock, Thread
 from urllib.parse import urlsplit
-from . import managed_evidence, settings, store
+from . import gpu_routing, managed_evidence, settings, store
 
 log = logging.getLogger("qsim.controller")
 
@@ -28,6 +28,16 @@ def _profile_fingerprint(profile):
                                      allow_nan=False).encode()).hexdigest()
 
 
+def _is_gpu_row(row):
+    raw = row['profile_json'] if 'profile_json' in row.keys() else None
+    if not raw:
+        return False
+    try:
+        return gpu_routing.is_gpu_circuit_context(json.loads(raw))
+    except (ValueError, TypeError):
+        return False
+
+
 def _execution_profile(row):
     """Validate persisted context without replacing it with current defaults."""
     raw = row['profile_json'] if 'profile_json' in row.keys() else None
@@ -35,6 +45,15 @@ def _execution_profile(row):
     physics = request.get('engine') in ('lindblad', 'scqubits', 'josim')
     if not physics and raw is None:
         return None
+    if not physics:
+        try:
+            context = json.loads(raw)
+            if not gpu_routing.is_gpu_circuit_context(context):
+                raise ValueError()
+            validated = gpu_routing.validate_gpu_execution_context(context, request)
+            return validated['worker_profile']
+        except (ValueError, TypeError, KeyError, AttributeError):
+            raise ValueError('execution_policy_mismatch: invalid persisted GPU context') from None
     try:
         context = json.loads(raw)
         fields = {'version','worker_profile','admission_policy_revision','allocation_plan_digest','algorithm'}
@@ -77,7 +96,60 @@ def task_config(row):
                  "QSIM_JOB_TOKEN": token},
         "run": "cd /opt/qsim && /opt/qsim-venv/bin/python -m qsim.worker",
     }
-    if profile is not None:
+    if profile is not None and profile.get('backend') == 'cuda':
+        resources = profile['resources']
+        infra = resources['infra']
+        config['resources'] = {
+            'infra': infra,
+            'cpus': resources['cpus'],
+            'memory': resources['memory'],
+            'use_spot': False,
+            'any_of': [{'accelerators': f"{gpu}:1"} for gpu in resources['accelerators']],
+            'image_id': 'docker:' + profile['image'],
+            'labels': {'workload': 'qsim'},
+        }
+        if re.fullmatch(r'k8s(?:/[A-Za-z0-9_.-]+)?', infra):
+            ephemeral = f"{resources['ephemeral_storage_gb']}G"
+            config['config'] = {
+                'kubernetes': {
+                    'set_pod_resource_limits': True,
+                    'pod_config': {
+                        'spec': {
+                            'automountServiceAccountToken': False,
+                            'containers': [
+                                {
+                                    'name': 'ray-node',
+                                    'imagePullPolicy': 'IfNotPresent',
+                                    'resources': {
+                                        'requests': {'ephemeral-storage': ephemeral},
+                                        'limits': {'ephemeral-storage': ephemeral},
+                                    },
+                                    'env': [{'name': 'UV_EXCLUDE_NEWER', 'value': '2026-08-01'}],
+                                },
+                            ],
+                        },
+                    },
+                },
+            }
+        canonical_context = json.dumps(
+            json.loads(row['profile_json']),
+            sort_keys=True,
+            separators=(',', ':'),
+            allow_nan=False,
+        )
+        config['envs'].update({
+            'QSIM_EXECUTION_CONTEXT': canonical_context,
+            'OPENBLAS_NUM_THREADS': '1',
+            'OMP_NUM_THREADS': '1',
+        })
+        # SkyPilot shadows bare sudo in root shells; bypass that function.
+        config['run'] = (
+            'cd /opt/qsim && /usr/bin/sudo -n -H -u qsim '
+            '--preserve-env=QSIM_JOB_URL,QSIM_JOB_TOKEN,QSIM_EXECUTION_CONTEXT,'
+            'OPENBLAS_NUM_THREADS,OMP_NUM_THREADS,CUDA_VISIBLE_DEVICES,LD_LIBRARY_PATH '
+            '/opt/qsim-venv/bin/python -m qsim.worker'
+        )
+    elif profile is not None:
         config['resources'] = {**profile['resources'], 'image_id': 'docker:' + profile['image'],
                                'labels': {'workload': 'qsim'}}
         config['envs']['QSIM_EXECUTION_CONTEXT'] = row['profile_json']
@@ -538,10 +610,42 @@ def advance(sky, row):
     try:
         profile = _execution_profile(row)
     except ValueError:
-        mark_failed(row['id'], 'Physics execution profile is unavailable; contact the service operator')
-        # No external intent exists, so there is no remote allocation to tear down.
+        message = (gpu_routing.GPU_CIRCUIT_ERRORS['policy_mismatch']
+                   if _is_gpu_row(row)
+                   else 'Physics execution profile is unavailable; contact the service operator')
+        now = time.time()
         with store.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            db.execute(
+                "UPDATE jobs SET status='FAILED', error=?, updated=? "
+                "WHERE id=? AND status NOT IN ('SUCCEEDED','FAILED','CANCELLED')",
+                (message, now, row['id']),
+            )
             db.execute('UPDATE jobs SET cleaned=1 WHERE id=?', (row['id'],))
+            if row['managed_id'] is None:
+                db.execute(
+                    "UPDATE gpu_spend_ledger SET settled_cents=0, settled_at=? "
+                    "WHERE job_id=? AND settled_cents IS NULL",
+                    (now, row['id']),
+                )
+        (settings.DATA / row['id'] / 'callback-token').unlink(missing_ok=True)
+        return
+    if profile is not None and profile.get('backend') == 'cuda':
+        now = time.time()
+        with store.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            db.execute(
+                "UPDATE jobs SET status='FAILED', error=?, updated=? "
+                "WHERE id=? AND status NOT IN ('SUCCEEDED','FAILED','CANCELLED')",
+                (gpu_routing.GPU_CIRCUIT_ERRORS['legacy_dispatch_refused'], now, row['id']),
+            )
+            db.execute('UPDATE jobs SET cleaned=1 WHERE id=?', (row['id'],))
+            if row['managed_id'] is None:
+                db.execute(
+                    "UPDATE gpu_spend_ledger SET settled_cents=0, settled_at=? "
+                    "WHERE job_id=? AND settled_cents IS NULL",
+                    (now, row['id']),
+                )
         (settings.DATA / row['id'] / 'callback-token').unlink(missing_ok=True)
         return
     image = profile['image'] if profile is not None else settings.WORKER_IMAGE
@@ -693,14 +797,25 @@ def tick(managed=None, *, route_managed=False):
                     and row['managed_status'] not in MANAGED_TERMINAL):
                 existing.append(row)
             continue
-        if route_managed and _unclaimed_dispatch(row):
-            if row['status'] == 'QUEUED':
+        if _unclaimed_dispatch(row) and row['status'] == 'CANCELLED' and row['started'] is None:
+            now = time.time()
+            with store.connect() as db:
+                db.execute('BEGIN IMMEDIATE')
+                if row['managed_id'] is None and not row['intent']:
+                    db.execute(
+                        "UPDATE gpu_spend_ledger SET settled_cents=0, settled_at=? "
+                        "WHERE job_id=? AND settled_cents IS NULL",
+                        (now, row['id']),
+                    )
+                db.execute('UPDATE jobs SET cleaned=1 WHERE id=?', (row['id'],))
+            (settings.DATA / row['id'] / 'callback-token').unlink(missing_ok=True)
+            continue
+        if _unclaimed_dispatch(row) and row['status'] == 'QUEUED':
+            if route_managed:
                 new.append(row)
                 continue
-            if row['status'] == 'CANCELLED' and row['started'] is None:
-                with store.connect() as db:
-                    db.execute('UPDATE jobs SET cleaned=1 WHERE id=?', (row['id'],))
-                (settings.DATA / row['id'] / 'callback-token').unlink(missing_ok=True)
+            if _is_gpu_row(row) and managed is not None:
+                new.append(row)
                 continue
         try:
             advance(sky, row)

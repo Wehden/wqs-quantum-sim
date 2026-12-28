@@ -49,10 +49,22 @@ def init():
             'managed_status': 'TEXT', 'managed_observed_at': 'REAL',
             'managed_image': 'TEXT', 'managed_task_digest': 'TEXT',
             'managed_timing_json': 'TEXT',
+            'gpu_telemetry_json': 'TEXT',
         }
         for name, declaration in additions.items():
             if name not in columns:
                 db.execute(f'ALTER TABLE job_dispatch ADD COLUMN {name} {declaration}')
+        db.execute("""CREATE TABLE IF NOT EXISTS gpu_spend_ledger (
+            job_id TEXT PRIMARY KEY,
+            tier_id TEXT NOT NULL,
+            budget_epoch TEXT NOT NULL,
+            reserved_cents INTEGER NOT NULL CHECK(reserved_cents > 0),
+            hourly_rate_cents INTEGER NOT NULL CHECK(hourly_rate_cents > 0),
+            min_billable_seconds INTEGER NOT NULL CHECK(min_billable_seconds >= 0),
+            settled_cents INTEGER CHECK(settled_cents IS NULL OR settled_cents >= 0),
+            created REAL NOT NULL,
+            settled_at REAL)""")
+        db.execute("CREATE INDEX IF NOT EXISTS gpu_spend_epoch ON gpu_spend_ledger(tier_id, budget_epoch)")
         db.execute("CREATE UNIQUE INDEX IF NOT EXISTS dispatch_managed_name "
                    "ON job_dispatch(managed_scope,managed_name) WHERE managed_name IS NOT NULL")
         db.execute("CREATE UNIQUE INDEX IF NOT EXISTS dispatch_managed_id "
