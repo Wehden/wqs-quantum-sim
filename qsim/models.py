@@ -120,6 +120,7 @@ class Completion(BaseModel):
     error: str | None = Field(default=None, max_length=2000)
     summary: dict | None = None
     artifact: str | None = Field(default=None, max_length=12 * 1024 * 1024)
+    telemetry: dict | None = None
 
 
 class KeyRequest(BaseModel):

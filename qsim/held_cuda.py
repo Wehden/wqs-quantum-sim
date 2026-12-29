@@ -13,14 +13,14 @@ import re
 import sys
 import time
 
-from . import controller, managed_evidence, release_control, settings, store
+from . import controller, gpu_routing, managed_evidence, release_control, settings, store
 from .qsim_cuda_canary import fixture
 
 HEX = r"[0-9a-f]{64}"
 IMAGE = r"[^\s@]+@sha256:" + HEX
-# All compatible amd64 accelerator labels in the Laminar Kubernetes context.
-# The CI image contains native cubins for SM 7.0, 8.6 and 12.0.
-PROFILE = {"accelerators": ["V100", "RTX3060", "RTX5060TI", "RTX5080"],
+# Compatible non-V100 amd64 accelerator labels in the Laminar Kubernetes context.
+# The CI image contains native cubins for SM 8.0, 8.6 and 12.0 (V100 / SM 7.0 excluded).
+PROFILE = {"accelerators": list(gpu_routing.INTERNAL_26Q_ACCELERATORS),
            "cpus": 2, "memory_gb": 16,
            "ephemeral_storage_gb": 30, "use_spot": False}
 

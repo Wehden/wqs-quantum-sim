@@ -14,7 +14,7 @@ assert os.getuid() != 0
 from qsim import api, adminweb, settings, store
 store.init()
 assert api.health() == {'status': 'ok'}
-assert not {'clifft', 'qsimcirq', 'qiskit_aer'} & sys.modules.keys()
+assert not {'cirq', 'clifft', 'qsimcirq', 'qiskit_aer'} & sys.modules.keys()
 if sys.argv[1] == 'api':
     # Exercise the installed ASGI server in the published image. Its only
     # network connection is the container's loopback health request.

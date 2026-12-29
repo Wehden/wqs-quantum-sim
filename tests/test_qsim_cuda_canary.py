@@ -38,6 +38,31 @@ def test_canary_rejects_mismatched_work_before_driver_or_limits(tmp_path, monkey
         canary.simulate(source, tmp_path / "result.json", "cuda")
 
 
+@pytest.mark.parametrize("arm", ["cuda", "cpu"])
+def test_canary_rlimits_omit_rlimit_as_only_on_cuda_arm(tmp_path, monkeypatch, arm):
+    import resource
+
+    limits = []
+    monkeypatch.setattr(canary.resource, "setrlimit", lambda kind, value: limits.append((kind, value)))
+
+    def fake_simulate_qsim(request, output, *, simulator_factory=None):
+        output.write_text(json.dumps({"status": "SUCCEEDED", "summary": {}, "artifact": "e30="}))
+
+    monkeypatch.setattr(canary, "simulate_qsim", fake_simulate_qsim)
+    source = tmp_path / "input.json"
+    output = tmp_path / "result.json"
+    source.write_text(json.dumps(canary.fixture("bit-order")))
+    canary.simulate(source, output, arm)
+
+    by_kind = dict(limits)
+    assert by_kind[resource.RLIMIT_FSIZE] == (12 * 1024**2, 12 * 1024**2)
+    assert by_kind[resource.RLIMIT_CORE] == (0, 0)
+    if arm == "cuda":
+        assert resource.RLIMIT_AS not in by_kind
+    else:
+        assert by_kind[resource.RLIMIT_AS] == (3 * canary.GIB, 3 * canary.GIB)
+
+
 def test_cuda_memory_peak_uses_live_allocations_in_timestamp_order():
     event = canary.AllocationEvent
     assert canary.peak_allocated_bytes([

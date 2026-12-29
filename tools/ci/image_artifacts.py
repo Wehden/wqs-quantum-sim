@@ -15,7 +15,7 @@ import zipfile
 from pathlib import Path
 
 from tools.cd.bundle import checksum
-from tools.cd.release import CUDA_TARGET, TARGETS, validate_bundle
+from tools.cd.release import ALL_TARGETS, CUDA_TARGET, TARGETS, validate_bundle
 from tools.ci.image_dispatch import (
     CONTROLLER,
     RUNS,
@@ -39,8 +39,8 @@ INVENTORY = "tested.json"
 MAX_BYTES = 24 * 1024**3
 
 
-def files(cuda):
-    targets = (*TARGETS, CUDA_TARGET) if cuda else TARGETS
+def files(cuda=True):
+    targets = ALL_TARGETS if cuda else TARGETS
     return {target + ext for target in targets for ext in (".tar", ".json")}
 
 
@@ -79,9 +79,8 @@ def capture():
     sha = os.environ["CHECKOUT"]
     root = Path("../candidate/build/release")
     xml = Path("../candidate/test-results") / JUNIT
-    cuda = (root / (CUDA_TARGET + ".json")).exists()
     require(
-        {file.name for file in root.iterdir()} == files(cuda),
+        {file.name for file in root.iterdir()} == files(True),
         "Unexpected release outputs",
     )
     producer = {
@@ -93,14 +92,14 @@ def capture():
         "parent_attempt": number(inputs["attempt"]),
         "head": os.environ["PARENT_HEAD"],
         "event": os.environ["PARENT_EVENT"],
-        "cuda": os.environ["WQS_HELD_GPU_CANARY"],
+        "cuda": True,
     }
     require(
         os.environ["GITHUB_JOB"] == "image" and os.environ["GITHUB_RUN_ATTEMPT"] == "1",
         "Unexpected producing job",
     )
     with (root / INVENTORY).open("x") as out:
-        json.dump(proof(root, xml, sha, cuda, producer), out)
+        json.dump(proof(root, xml, sha, True, producer), out)
 
 
 def artifacts(api, run):
@@ -269,18 +268,12 @@ def fetch(api, attempt, child, job_id):
         and image["runner_id"] == attempt.runner,
         "Unsuccessful or wrong producer",
     )
-    planned = os.environ.get("WQS_HELD_GPU_CANARY", "")
-    cuda = False
-    if planned:
-        commit = api("GET", "/git/commits/" + attempt.checkout)
-        parents = commit["parents"]
-        cuda = planned == attempt.checkout or (len(parents) == 2 and parents[1]["sha"] == planned)
     items = artifacts(api, child)
     bundle, physics = f"image-transfer-{child}-1", f"physics-image-results-{child}-1"
     require(set(items) == {bundle, physics}, "Unexpected child artifacts")
     root = Path("verified-images")
     root.mkdir()
-    download(api, items[bundle], child, attempt.dispatch, files(cuda) | {INVENTORY}, root)
+    download(api, items[bundle], child, attempt.dispatch, files(True) | {INVENTORY}, root)
     download(api, items[physics], child, attempt.dispatch, {JUNIT}, Path("."))
     producer = {
         "child": child,
@@ -291,15 +284,15 @@ def fetch(api, attempt, child, job_id):
         "parent_attempt": attempt.attempt,
         "head": parent["head_sha"],
         "event": parent["event"],
-        "cuda": planned,
+        "cuda": True,
     }
-    receipt = proof(root, Path(JUNIT), attempt.checkout, cuda, producer)
+    receipt = proof(root, Path(JUNIT), attempt.checkout, True, producer)
     require(json.loads((root / INVENTORY).read_text()) == receipt, "Tested image mismatch")
     verify_junit(Path(JUNIT), receipt["tested"]["worker"]["image"])
     (root / INVENTORY).rename(INVENTORY)
     release = parent["event"] == "push" and parent["head_branch"] == "main"
     name = "wqs-release-" + attempt.checkout if release else f"wqs-ci-only-{attempt.parent}-{attempt.attempt}"
-    staging = cuda and parent["event"] == "pull_request"
+    staging = parent["event"] == "pull_request"
     existing = artifacts(api, attempt.parent)
     require(
         name not in existing and (not staging or "wqs-cuda-staging-" + attempt.checkout not in existing),
@@ -312,7 +305,8 @@ def verify_parent(api, attempt):
     items = artifacts(api, attempt.parent)
     root = Path("verified-images")
     tested = json.loads(Path(INVENTORY).read_text())
-    expected = files(CUDA_TARGET in tested["tested"])
+    require(CUDA_TARGET in tested["tested"], "Missing CUDA release proof")
+    expected = files(True)
     targets = [
         (os.environ["NAME"], expected, "ARCHIVE_ID"),
         (

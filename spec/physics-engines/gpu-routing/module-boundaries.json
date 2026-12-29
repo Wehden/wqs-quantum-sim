@@ -1,0 +1,297 @@
+{
+  "version": "1.0.0",
+  "boundaries": [
+    {
+      "module": "qsim/gpu_routing.py",
+      "description": "Stdlib-only pure-Python single-pass QASM classifier, tier policy, profile_json builder/validator, sanitized error catalog, and telemetry validator; safe for import by api, controller, worker, and release_probe.",
+      "allowed_imports_from": [
+        "collections.abc",
+        "dataclasses",
+        "hashlib",
+        "json",
+        "math",
+        "re",
+        "typing"
+      ],
+      "forbidden_imports_from": [
+        "cirq",
+        "qsimcirq",
+        "clifft",
+        "qiskit",
+        "qiskit_aer",
+        "qutip",
+        "scqubits",
+        "scipy",
+        "numpy",
+        "cupy",
+        "sky",
+        "kubernetes",
+        "ctypes",
+        "subprocess",
+        "sqlite3",
+        "os",
+        "qsim.api",
+        "qsim.auth",
+        "qsim.store",
+        "qsim.controller",
+        "qsim.worker",
+        "qsim.qasm_adapter"
+      ]
+    },
+    {
+      "module": "qsim/models.py",
+      "description": "Strict Pydantic request and callback schemas; API-safe with zero native simulator imports.",
+      "allowed_imports_from": [
+        "math",
+        "typing",
+        "pydantic",
+        "qsim.qasm_adapter",
+        "qsim.gpu_routing"
+      ],
+      "forbidden_imports_from": [
+        "cirq",
+        "qsimcirq",
+        "clifft",
+        "qiskit",
+        "qiskit_aer",
+        "qutip",
+        "scqubits",
+        "scipy",
+        "cupy",
+        "sky",
+        "subprocess",
+        "qsim.worker",
+        "qsim.controller",
+        "qsim.store"
+      ]
+    },
+    {
+      "module": "qsim/api.py",
+      "description": "Public and internal HTTP admission/callback service; must never import native simulation libraries or SkyPilot.",
+      "allowed_imports_from": [
+        "fastapi",
+        "pydantic",
+        "numpy",
+        "zipfile",
+        "qsim.settings",
+        "qsim.store",
+        "qsim.auth",
+        "qsim.models",
+        "qsim.gpu_routing",
+        "qsim.qasm_adapter",
+        "qsim.physics_submission",
+        "qsim.physics_results",
+        "qsim.http_boundary",
+        "qsim.streams",
+        "qsim.public_docs"
+      ],
+      "forbidden_imports_from": [
+        "cirq",
+        "qsimcirq",
+        "clifft",
+        "qiskit",
+        "qiskit_aer",
+        "qutip",
+        "scqubits",
+        "scipy",
+        "cupy",
+        "sky",
+        "kubernetes",
+        "qsim.worker",
+        "qsim.controller",
+        "qsim.held_cuda",
+        "qsim.qsim_cuda_canary"
+      ]
+    },
+    {
+      "module": "qsim/controller.py",
+      "description": "Single durable SkyPilot dispatcher; validates persisted profiles and settles spend rows without importing simulator libraries.",
+      "allowed_imports_from": [
+        "sky",
+        "qsim.settings",
+        "qsim.store",
+        "qsim.managed_evidence",
+        "qsim.gpu_routing"
+      ],
+      "forbidden_imports_from": [
+        "cirq",
+        "qsimcirq",
+        "clifft",
+        "qiskit",
+        "qiskit_aer",
+        "qutip",
+        "scqubits",
+        "scipy",
+        "cupy",
+        "qsim.api",
+        "qsim.worker",
+        "qsim.qasm_adapter"
+      ]
+    },
+    {
+      "module": "qsim/observability.py",
+      "description": "Read-only SkyPilot and Kubernetes allocation/retirement observer; never dispatches jobs or imports simulator libraries.",
+      "allowed_imports_from": [
+        "sky",
+        "kubernetes",
+        "qsim.managed_evidence",
+        "qsim.settings",
+        "qsim.store",
+        "qsim.controller",
+        "qsim.gpu_routing"
+      ],
+      "forbidden_imports_from": [
+        "cirq",
+        "qsimcirq",
+        "clifft",
+        "qiskit",
+        "qiskit_aer",
+        "qutip",
+        "scqubits",
+        "scipy",
+        "cupy",
+        "qsim.api",
+        "qsim.worker",
+        "qsim.qasm_adapter"
+      ]
+    },
+    {
+      "module": "qsim/worker.py",
+      "description": "Remote worker runner and isolated fresh simulation child; no database, scheduler, or public API imports.",
+      "allowed_imports_from": [
+        "ctypes",
+        "hashlib",
+        "importlib.metadata",
+        "json",
+        "resource",
+        "subprocess",
+        "urllib.request",
+        "numpy",
+        "cirq",
+        "qsimcirq",
+        "clifft",
+        "qsim.gpu_routing",
+        "qsim.qasm_adapter",
+        "qsim.aer_adapter",
+        "qsim.physics_results",
+        "qsim.lindblad_models",
+        "qsim.lindblad_adapter",
+        "qsim.scqubits_models",
+        "qsim.scqubits_adapter",
+        "qsim.josim_models",
+        "qsim.josim_adapter"
+      ],
+      "forbidden_imports_from": [
+        "sky",
+        "kubernetes",
+        "fastapi",
+        "qsim.api",
+        "qsim.auth",
+        "qsim.store",
+        "qsim.controller",
+        "qsim.settings",
+        "qsim.observability",
+        "qsim.held_cuda"
+      ]
+    },
+    {
+      "module": "qsim/qasm_adapter.py",
+      "description": "Native Cirq QASM parser inside worker child; imports cirq/qsimcirq lazily inside prepare() so top-level SUPPORTED_COMBINATIONS remains API-safe.",
+      "allowed_imports_from": [
+        "importlib.metadata",
+        "math",
+        "numpy",
+        "cirq",
+        "qsimcirq"
+      ],
+      "forbidden_imports_from": [
+        "sky",
+        "kubernetes",
+        "qsim.api",
+        "qsim.auth",
+        "qsim.store",
+        "qsim.controller",
+        "qsim.worker",
+        "qsim.settings"
+      ]
+    },
+    {
+      "module": "qsim/release_probe.py",
+      "description": "Read-only release acceptance probe; validates DB/observer evidence without mutating admission or dispatching jobs.",
+      "allowed_imports_from": [
+        "numpy",
+        "sky",
+        "qsim.release_control",
+        "qsim.settings",
+        "qsim.store",
+        "qsim.models",
+        "qsim.gpu_routing",
+        "qsim.managed_evidence",
+        "qsim.controller",
+        "qsim.physics_submission",
+        "qsim.physics_results"
+      ],
+      "forbidden_imports_from": [
+        "cirq",
+        "qsimcirq",
+        "clifft",
+        "qiskit",
+        "qiskit_aer",
+        "qsim.api",
+        "qsim.worker",
+        "qsim.qsim_cuda_canary"
+      ]
+    },
+    {
+      "module": "tools/cd/release.py",
+      "description": "Standalone stdlib CD gate, bundle validator, publisher, and schema-4 acceptance verifier; no application or simulator dependencies.",
+      "allowed_imports_from": [
+        "argparse",
+        "fcntl",
+        "hashlib",
+        "json",
+        "os",
+        "pathlib",
+        "re",
+        "subprocess",
+        "sys",
+        "tarfile",
+        "time",
+        "urllib.parse",
+        "urllib.request",
+        "uuid"
+      ],
+      "forbidden_imports_from": [
+        "cirq",
+        "qsimcirq",
+        "clifft",
+        "qiskit",
+        "qiskit_aer",
+        "numpy",
+        "sky",
+        "qsim"
+      ]
+    },
+    {
+      "module": "tools/cd/acceptance.py",
+      "description": "Live acceptance hook running on the deployment runner; uses HTTP/kubectl/numpy without native simulator imports.",
+      "allowed_imports_from": [
+        "numpy",
+        "tools.cd.release",
+        "qsim.release_probe"
+      ],
+      "forbidden_imports_from": [
+        "cirq",
+        "qsimcirq",
+        "clifft",
+        "qiskit",
+        "qiskit_aer",
+        "qutip",
+        "scqubits",
+        "sky",
+        "qsim.worker",
+        "qsim.controller"
+      ]
+    }
+  ]
+}

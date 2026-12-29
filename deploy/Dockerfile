@@ -42,7 +42,7 @@ COPY pyproject.toml uv.lock ./
 RUN UV_PROJECT_ENVIRONMENT=/opt/qsim-venv uv sync --frozen --no-dev --extra worker
 # The 5.4.0 Linux wheel omits LICENSE.txt. Ship the locked source notice in both workers.
 COPY vendor/qutip/5.4.0/LICENSE.txt /usr/share/doc/qutip/5.4.0/LICENSE.txt
-COPY qsim/__init__.py qsim/worker.py qsim/qasm_adapter.py qsim/aer_adapter.py /opt/qsim/qsim/
+COPY qsim/__init__.py qsim/gpu_routing.py qsim/worker.py qsim/qasm_adapter.py qsim/aer_adapter.py /opt/qsim/qsim/
 COPY qsim/physics_results.py qsim/lindblad_models.py qsim/lindblad_model.py qsim/lindblad_adapter.py \
      qsim/scqubits_models.py qsim/scqubits_adapter.py qsim/josim_models.py \
      qsim/josim_validation.py qsim/josim_adapter.py /opt/qsim/qsim/
@@ -55,7 +55,7 @@ CMD ["sleep", "infinity"]
 FROM nvidia/cuda:12.8.1-devel-ubuntu22.04@sha256:6617a625f4090c76c545a0e7d63f2e441718ef9af7f4efe7dd1242a29e289fd7 AS qsim-cuda-toolkit
 FROM python:3.12-bookworm@sha256:dbbe4ceb97851e2e5fa83798b239811f871cb743b259ba3563737349f6bcfaa0 AS qsim-cuda-build
 COPY --from=qsim-cuda-toolkit /usr/local/cuda-12.8 /usr/local/cuda-12.8
-ENV PATH="/usr/local/cuda-12.8/bin:$PATH" CUDAARCHS="70-real;86-real;120-real" CMAKE_BUILD_PARALLEL_LEVEL=2 CPATH=/usr/local/include/python3.12
+ENV PATH="/usr/local/cuda-12.8/bin:$PATH" CUDAARCHS="80-real;86-real;120-real" CMAKE_BUILD_PARALLEL_LEVEL=2 CPATH=/usr/local/include/python3.12
 RUN apt-get update && apt-get install -y --no-install-recommends git g++ make && rm -rf /var/lib/apt/lists/*
 COPY deploy/qsim-cuda/build.lock /build/requirements.lock
 RUN python -m pip install --no-cache-dir --only-binary=:all: --require-hashes -r /build/requirements.lock
@@ -67,7 +67,8 @@ RUN printf 'find_package(pybind11 2.13.6 EXACT CONFIG REQUIRED)\n' > /build/qsim
 RUN --network=none python -m pip wheel --no-build-isolation --no-deps --no-index -w /wheels /build/qsim \
     && python -m zipfile -e /wheels/qsimcirq-0.22.1-*.whl /tmp/qsim-wheel \
     && targets="$(cuobjdump --list-elf /tmp/qsim-wheel/qsimcirq/qsim_cuda*.so)" \
-    && for sm in 70 86 120; do printf '%s\n' "$targets" | grep -q "sm_${sm}\b" || exit 1; done
+    && for sm in 80 86 120; do printf '%s\n' "$targets" | grep -q "sm_${sm}\b" || exit 1; done \
+    && ! printf '%s\n' "$targets" | grep -q 'sm_70\b'
 
 COPY deploy/qsim-cuda/vram.c /build/vram.c
 RUN mkdir /vram \
@@ -79,6 +80,9 @@ RUN mkdir /vram \
 FROM worker-base AS worker-qsim-cuda
 LABEL org.opencontainers.image.qsim-source=8d7150a7f796e8f7ebbf7587e67e80ed2674a5d0
 COPY qsim/qsim_cuda_canary.py /opt/qsim/qsim/
+RUN /opt/qsim-venv/bin/python -I -c "import hashlib,json,pathlib; p=pathlib.Path('/opt/josim/share/physics-policy.json'); m=json.loads(p.read_text()); m['source_sha256']={f.name:hashlib.sha256(f.read_bytes()).hexdigest() for f in sorted(pathlib.Path('/opt/qsim/qsim').glob('*.py'))}; p.write_text(json.dumps(m,sort_keys=True))" \
+    && chown root:root /opt/josim/share/physics-policy.json /opt/qsim/qsim/*.py \
+    && chmod 0644 /opt/josim/share/physics-policy.json /opt/qsim/qsim/*.py
 COPY --from=qsim-cuda-build /vram /opt/qsim/vram
 COPY --from=qsim-cuda-toolkit /usr/share/doc/cuda-cupti-12-8/copyright /opt/qsim/vram/CUPTI-copyright
 COPY deploy/qsim-cuda/qualify.py /opt/qsim/

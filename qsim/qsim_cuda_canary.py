@@ -105,8 +105,9 @@ def simulate(source, output, arm, *, measure_vram=False):
     gpu = arm == "cuda"
     request = json.loads(source.read_text())
     verify_fixture(request)
-    limit = (12 if gpu else 3) * GIB
-    resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+    if not gpu:
+        limit = 3 * GIB
+        resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
     resource.setrlimit(resource.RLIMIT_FSIZE, (12 * 1024**2,) * 2)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     proof = {}

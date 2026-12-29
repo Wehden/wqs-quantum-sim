@@ -1,0 +1,406 @@
+{
+  "version": "1.0.0",
+  "modules": {
+    "qsim/gpu_routing.py": {
+      "description": "Pure-Python single-pass non-backtracking QASM admission classifier, certified qsim GPU tier specs, immutable profile_json context builders/validators, fixed sanitized error catalog, and bounded worker GPU telemetry validation. Zero simulator, scheduler, or database imports.",
+      "public_exports": [
+        {
+          "name": "INTERNAL_26Q_ACCELERATORS",
+          "kind": "constant",
+          "signature": "tuple[str, ...] = ('RTX3060', 'RTX5060TI', 'RTX5080')"
+        },
+        {
+          "name": "INTERNAL_28Q_ACCELERATORS",
+          "kind": "constant",
+          "signature": "tuple[str, ...] = ('RTX5060TI', 'RTX5080')"
+        },
+        {
+          "name": "DEFAULT_30Q_ACCELERATORS",
+          "kind": "constant",
+          "signature": "tuple[str, ...] = ('A100-80GB',)"
+        },
+        {
+          "name": "GPU_ROUTING_POLICY_REVISION",
+          "kind": "constant",
+          "signature": "str = 'qsim-gpu-routing-v1'"
+        },
+        {
+          "name": "STD_MULTI_QUBIT_GATES",
+          "kind": "constant",
+          "signature": "frozenset[str]"
+        },
+        {
+          "name": "GPU_CIRCUIT_ERRORS",
+          "kind": "constant",
+          "signature": "Mapping[str, str] (fixed allowlisted sanitized error catalog)"
+        },
+        {
+          "name": "QasmClassification",
+          "kind": "type",
+          "signature": "QasmClassification(header_version: str | None, declared_qubits: int | None, declared_classical: int, declared_inputs: tuple[str, ...], has_custom_gate: bool, has_disallowed_control_or_nonunitary: bool, has_unsupported_include: bool, multi_qubit_gate_statements: int, uncertain: bool)"
+        },
+        {
+          "name": "GpuTierSpec",
+          "kind": "type",
+          "signature": "GpuTierSpec(tier_id: str, min_qubits: int, max_qubits: int, max_circuit_chars: int, allowed_formats: tuple[str, ...], allowed_operations: tuple[str, ...], max_shots: int | None, min_free_vram_mib: int, cpus: int, memory_gb: int, ephemeral_storage_gb: int, infra_pattern: str, accelerators: tuple[str, ...], max_fused_gate_size: Mapping[str, int])"
+        },
+        {
+          "name": "classify_qasm",
+          "kind": "function",
+          "signature": "classify_qasm(source: str, input_format: str) -> QasmClassification"
+        },
+        {
+          "name": "select_qsim_tier",
+          "kind": "function",
+          "signature": "select_qsim_tier(request: Mapping[str, object], classification: QasmClassification, *, gpu_enabled: bool, enable_28q: bool = False, enable_30q: bool = False) -> str | None"
+        },
+        {
+          "name": "make_gpu_execution_context",
+          "kind": "function",
+          "signature": "make_gpu_execution_context(tier_id: str, classification: QasmClassification, request: Mapping[str, object], *, image: str, native_sha256: str, infra: str, accelerators: Sequence[str] | None = None) -> dict"
+        },
+        {
+          "name": "validate_gpu_execution_context",
+          "kind": "function",
+          "signature": "validate_gpu_execution_context(context: Mapping[str, object], request: Mapping[str, object] | None = None) -> dict"
+        },
+        {
+          "name": "validate_gpu_telemetry",
+          "kind": "function",
+          "signature": "validate_gpu_telemetry(telemetry: Mapping[str, object], context: Mapping[str, object], *, require_complete: bool = True) -> dict"
+        },
+        {
+          "name": "is_gpu_circuit_context",
+          "kind": "function",
+          "signature": "is_gpu_circuit_context(context: object) -> bool"
+        }
+      ],
+      "internal_only": [
+        "_tokenize_qasm",
+        "_parse_register_declaration",
+        "_parse_input_declaration",
+        "_resolve_qubit_operand",
+        "_TIERS",
+        "_ALLOWED_INCLUDES",
+        "_ALLOWED_NON_V100_ACCELERATORS"
+      ]
+    },
+    "qsim/settings.py": {
+      "description": "Additive server-side CUDA worker image/native-SHA, tier enablement, infra allowlist, and 30q spend/in-flight config; gpu_routing_config() and qsim_max_qubits() read os.environ dynamically (compatible with monkeypatch.setenv tests) and gate qsim_max_qubits() on complete valid configuration. Existing exports unchanged.",
+      "public_exports": [
+        {
+          "name": "CUDA_WORKER_IMAGE",
+          "kind": "constant",
+          "signature": "str (from QSIM_CUDA_WORKER_IMAGE)"
+        },
+        {
+          "name": "CUDA_NATIVE_SHA256",
+          "kind": "constant",
+          "signature": "str (from QSIM_CUDA_NATIVE_SHA256)"
+        },
+        {
+          "name": "gpu_routing_config",
+          "kind": "function",
+          "signature": "gpu_routing_config() -> dict"
+        },
+        {
+          "name": "qsim_max_qubits",
+          "kind": "function",
+          "signature": "qsim_max_qubits() -> int"
+        }
+      ],
+      "internal_only": [
+        "_parse_positive_int_env",
+        "_parse_nonnegative_int_env",
+        "_parse_accelerator_list"
+      ]
+    },
+    "qsim/models.py": {
+      "description": "Strict request/callback Pydantic models preserving ConfigDict(extra='forbid', strict=True). Enforces Increment 2 65,536 vs 131,072 char cap and structural >26q validation plus optional Completion.telemetry.",
+      "public_exports": [
+        {
+          "name": "Submission",
+          "kind": "class",
+          "signature": "Submission(engine, name, circuit, shots, seed, input_format, operation, bitstrings, bit_order, bindings)"
+        },
+        {
+          "name": "QasmSubmission",
+          "kind": "class",
+          "signature": "QasmSubmission(engine, name, circuit, operation, shots, seed, bitstrings, bit_order)"
+        },
+        {
+          "name": "Qasm3Submission",
+          "kind": "class",
+          "signature": "Qasm3Submission(engine, name, circuit, operation, shots, seed, bitstrings, bit_order, bindings)"
+        },
+        {
+          "name": "Completion",
+          "kind": "class",
+          "signature": "Completion(status, error=None, summary=None, artifact=None, telemetry=None)"
+        }
+      ],
+      "internal_only": [
+        "_validate_circuit_length_and_tier"
+      ]
+    },
+    "qsim/store.py": {
+      "description": "Additive SQLite schema migrations: job_dispatch.gpu_telemetry_json and gpu_spend_ledger table with immutable per-job hourly_rate_cents and min_billable_seconds.",
+      "public_exports": [
+        {
+          "name": "init",
+          "kind": "function",
+          "signature": "init() -> None"
+        },
+        {
+          "name": "connect",
+          "kind": "function",
+          "signature": "connect() -> AbstractContextManager[sqlite3.Connection]"
+        },
+        {
+          "name": "public",
+          "kind": "function",
+          "signature": "public(row: sqlite3.Row) -> dict"
+        }
+      ],
+      "internal_only": []
+    },
+    "qsim/api.py": {
+      "description": "HTTP admission, capabilities, and internal worker callback boundary. Enforces exact BEGIN IMMEDIATE ordering (idempotency -> hold -> live tier/CUDA config -> 30q inflight+spend -> token -> INSERTs); rejects telemetry on RUNNING/non-GPU jobs; validates GPU callback telemetry, allowlisted errors/summaries, and bounded ZIP/NPY headers before np.load.",
+      "public_exports": [
+        {
+          "name": "app",
+          "kind": "constant",
+          "signature": "FastAPI"
+        },
+        {
+          "name": "enqueue",
+          "kind": "function",
+          "signature": "enqueue(body: Submission | NormalizedPhysicsRequest, user: str, idempotency_key: str | None) -> JSONResponse"
+        },
+        {
+          "name": "capabilities",
+          "kind": "function",
+          "signature": "capabilities(user: str) -> dict"
+        },
+        {
+          "name": "input_job",
+          "kind": "function",
+          "signature": "input_job(job_id: str, authorization: str, execution_protocol: str) -> dict"
+        },
+        {
+          "name": "complete",
+          "kind": "function",
+          "signature": "complete(job_id: str, body: Completion, authorization: str) -> dict"
+        }
+      ],
+      "internal_only": [
+        "_reserve_gpu_spend",
+        "_validate_gpu_circuit_callback"
+      ]
+    },
+    "qsim/controller.py": {
+      "description": "SkyPilot Managed Jobs dispatcher extended to validate persisted kind='qsim-gpu' profiles, render unordered non-V100 any_of specs with K8s pod_config, sudo --preserve-env CUDA vars, and --secret QSIM_JOB_TOKEN, block CUDA jobs from legacy worker_pool with 0-cent ledger cleanup, and settle gpu_spend_ledger atomically using persisted row rates.",
+      "public_exports": [
+        {
+          "name": "task_config",
+          "kind": "function",
+          "signature": "task_config(row: Mapping[str, object]) -> dict"
+        },
+        {
+          "name": "submit_managed",
+          "kind": "function",
+          "signature": "submit_managed(cli: ManagedCLI, row: Mapping[str, object]) -> None"
+        },
+        {
+          "name": "reconcile_managed",
+          "kind": "function",
+          "signature": "reconcile_managed(cli: ManagedCLI, rows: Sequence[Mapping[str, object]]) -> None"
+        },
+        {
+          "name": "tick",
+          "kind": "function",
+          "signature": "tick(managed: ManagedDispatcher | None = None, *, route_managed: bool = False) -> None"
+        }
+      ],
+      "internal_only": [
+        "_execution_profile",
+        "_record_managed_observation",
+        "_settle_gpu_spend"
+      ]
+    },
+    "qsim/observability.py": {
+      "description": "Read-only SkyPilot and Kubernetes observer; confirms K8s pod allocation/retirement for internal GPU tiers and writes cloud_managed allocation evidence ({allocation_kind, provider, cluster, worker_image, gpus, observed_at, retired_at}) after confirming terminal Managed Jobs status + zero active clusters via sky.get(sky.status(all_users=True)) for non-K8s 30q cloud jobs.",
+      "public_exports": [
+        {
+          "name": "collect_managed",
+          "kind": "function",
+          "signature": "collect_managed() -> None"
+        }
+      ],
+      "internal_only": [
+        "_reconcile_non_k8s_retirement"
+      ]
+    },
+    "qsim/qasm_adapter.py": {
+      "description": "Native Cirq QASM2/QASM3 parser and expansion guard inside the credential-free worker child. Preserves (26, 65536) defaults while allowing explicit verified GPU tier ceilings.",
+      "public_exports": [
+        {
+          "name": "SUPPORTED_COMBINATIONS",
+          "kind": "constant",
+          "signature": "dict[str, dict[str, tuple[str, ...]]]"
+        },
+        {
+          "name": "prepare",
+          "kind": "function",
+          "signature": "prepare(request: Mapping[str, object], *, max_qubits: int = 26, max_circuit_chars: int = 65536) -> tuple[cirq.Circuit, dict]"
+        },
+        {
+          "name": "final_memory",
+          "kind": "function",
+          "signature": "final_memory(native_result: object, metadata: Mapping[str, object], shots: int) -> numpy.ndarray"
+        }
+      ],
+      "internal_only": [
+        "_preflight",
+        "_check_expansion"
+      ]
+    },
+    "qsim/worker.py": {
+      "description": "Worker outer runner and isolated simulation child. Pops QSIM_JOB_TOKEN from os.environ after reading, enforces bidirectional QSIM_EXECUTION_CONTEXT equality, runs GPU child with DEVNULL streams and bounded output checks, applies RLIMIT_FSIZE=12MiB and RLIMIT_CORE=0 before parsing and omits RLIMIT_AS only on validated CUDA children, verifies sys.prefix native qsim_cuda SHA-256, cuDeviceGetCount==1, SM >= 8.0, VRAM floor, and exact qubit count, and fails with allowlisted errors and zero CPU fallback.",
+      "public_exports": [
+        {
+          "name": "remote",
+          "kind": "function",
+          "signature": "remote(*, simulator_module: str = 'qsim.worker', simulator_args: tuple[str, ...] = ('simulate',), device_env: tuple[str, ...] = ()) -> int"
+        },
+        {
+          "name": "simulate",
+          "kind": "function",
+          "signature": "simulate(source: Path, output: Path) -> None"
+        },
+        {
+          "name": "simulate_qsim_gpu",
+          "kind": "function",
+          "signature": "simulate_qsim_gpu(request: Mapping[str, object], output: Path, execution_context: Mapping[str, object], *, cuda_driver_factory: Callable | None = None, simulator_factory: Callable | None = None) -> None"
+        }
+      ],
+      "internal_only": [
+        "_cuda_preflight",
+        "_cuda_postflight_sync",
+        "_read_gpu_circuit_payload",
+        "_gpu_circuit_failure",
+        "_runtime_policy"
+      ]
+    },
+    "qsim/held_cuda.py": {
+      "description": "Protected held CUDA verifier updated to share non-V100 accelerator list from qsim.gpu_routing.",
+      "public_exports": [
+        {
+          "name": "PROFILE",
+          "kind": "constant",
+          "signature": "dict (accelerators from INTERNAL_26Q_ACCELERATORS, excluding V100)"
+        },
+        {
+          "name": "task_config",
+          "kind": "function",
+          "signature": "task_config(image: str, infra: str, name: str | None = None) -> dict"
+        }
+      ],
+      "internal_only": []
+    },
+    "qsim/qsim_cuda_canary.py": {
+      "description": "Exact-image CUDA qualification child updated to omit RLIMIT_AS on CUDA arm while preserving 3 GiB RLIMIT_AS on CPU arm.",
+      "public_exports": [
+        {
+          "name": "simulate",
+          "kind": "function",
+          "signature": "simulate(source: Path, output: Path, arm: str, *, measure_vram: bool = False) -> None"
+        }
+      ],
+      "internal_only": []
+    },
+    "qsim/release_probe.py": {
+      "description": "Read-only release acceptance probe extended to include live public-API GPU case(s) and verify GPU profile_json, gpu_telemetry_json, worker-qsim-cuda digest, gpus==1 allocation, and retirement.",
+      "public_exports": [
+        {
+          "name": "release_cases",
+          "kind": "function",
+          "signature": "release_cases(exported: Mapping | None = None, *, include_gpu: bool = True, include_28q: bool = False, include_30q: bool = False) -> dict"
+        },
+        {
+          "name": "probe",
+          "kind": "function",
+          "signature": "probe(sha: str, owner: str, job_ids: Mapping[str, str] | Sequence[str], native: bool = False, sky: object = None, worker_image: str | None = None, *, cuda_worker_image: str | None = None, cuda_native_sha: str | None = None) -> dict"
+        }
+      ],
+      "internal_only": [
+        "_qasm3_gpu_26q_case"
+      ]
+    },
+    "tools/cd/release.py": {
+      "description": "Main CI 4-target bundle validator, immutable publisher, full QSIM_CUDA_*/QSIM_GPU_* capture & env propagator (apply/rehearse_dispatch_backout taking cuda_native_sha), SMOKE_CASES (21 CPU/physics preserved) + distinct GPU_CASES, schema-4 CPU+GPU acceptance verifier (including non-K8s cloud_managed branch for 30q and same-SHA deploy replay checks), and publish_version() handling schema 1-4.",
+      "public_exports": [
+        {
+          "name": "ALL_TARGETS",
+          "kind": "constant",
+          "signature": "tuple[str, ...] = ('api', 'controller', 'worker', 'worker-qsim-cuda')"
+        },
+        {
+          "name": "SMOKE_CASES",
+          "kind": "constant",
+          "signature": "set[str] (existing 21 CPU/physics cases preserved for schema 2/3 readback)"
+        },
+        {
+          "name": "GPU_CASES",
+          "kind": "constant",
+          "signature": "set[str] (live public-API GPU acceptance cases for schema 4)"
+        },
+        {
+          "name": "validate_bundle",
+          "kind": "function",
+          "signature": "validate_bundle(root: Path, sha: str, cuda_canary: bool = True) -> dict"
+        },
+        {
+          "name": "verify_managed_receipt",
+          "kind": "function",
+          "signature": "verify_managed_receipt(record: Mapping[str, object], image: str, identifier: str, owner: str, *, gpus: int = 0, memory: int = 4, storage: int = 0, allow_cloud: bool = False) -> tuple[str, int]"
+        },
+        {
+          "name": "verify_acceptance",
+          "kind": "function",
+          "signature": "verify_acceptance(evidence: Mapping[str, object], sha: str, *, require_physics: bool = True, require_gpu: bool = True, worker_image: str | None = None, cuda_worker_image: str | None = None, cuda_native_sha: str | None = None, smoke_owner: str | None = None, managed_scope: str | None = None) -> None"
+        },
+        {
+          "name": "publish_version",
+          "kind": "function",
+          "signature": "publish_version(config: Mapping[str, object], sha: str, version: str) -> None"
+        },
+        {
+          "name": "Deployer",
+          "kind": "class",
+          "signature": "Deployer(config); apply(role, images, sha, *, cuda_native_sha=None); rehearse_dispatch_backout(sha, images, scope, *, cuda_native_sha=None); deploy(root, sha, run_id, *, cuda_preflight=None, managed_dispatch=False)"
+        }
+      ],
+      "internal_only": []
+    },
+    "tools/cd/acceptance.py": {
+      "description": "Live acceptance runner submitting CPU/physics and live public-API GPU case(s), verifying deployment CUDA env vars, numerical parity against frozen references, public GET /api/jobs/{id} redaction, and schema-4 receipts.",
+      "public_exports": [
+        {
+          "name": "verify_result",
+          "kind": "function",
+          "signature": "verify_result(body: Mapping, summary: Mapping, artifact: bytes, *, name: str | None = None, related: Mapping | None = None) -> dict | None"
+        },
+        {
+          "name": "Acceptance",
+          "kind": "class",
+          "signature": "Acceptance(config: Mapping, sha: str)"
+        }
+      ],
+      "internal_only": [
+        "_verify_qsim_gpu_reference",
+        "_verify_public_redaction"
+      ]
+    }
+  }
+}

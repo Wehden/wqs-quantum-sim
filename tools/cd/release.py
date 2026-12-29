@@ -16,6 +16,7 @@ import urllib.request
 REPOSITORY = 'Wehden/wqs-quantum-sim'
 TARGETS = ('api', 'controller', 'worker')
 CUDA_TARGET = 'worker-qsim-cuda'
+ALL_TARGETS = ('api', 'controller', 'worker', 'worker-qsim-cuda')
 ROLES = {'api': 'api', 'admin': 'api', 'controller': 'controller', 'observer': 'controller'}
 
 
@@ -131,12 +132,12 @@ def verify_loaded_content(actual, expected, sha):
         raise ValueError('Loaded image content mismatch')
 
 
-def validate_bundle(root, sha, cuda_canary=False):
+def validate_bundle(root, sha, cuda_canary=True):
     if (root / (CUDA_TARGET + '.json')).exists() != cuda_canary or (
             (root / (CUDA_TARGET + '.tar')).exists() != cuda_canary):
         raise ValueError('CUDA artifact must match the requested release mode')
     result = {}
-    for target in (*TARGETS, CUDA_TARGET) if cuda_canary else TARGETS:
+    for target in ALL_TARGETS if cuda_canary else TARGETS:
         record = json.loads((root / (target + '.json')).read_text())
         if (record['schema'] != 1 or record['source_sha'] != sha or record['target'] != target
                 or record['archive'] != target + '.tar' or record['platform'] != 'linux/amd64'
@@ -329,25 +330,51 @@ class Deployer:
                 raise ValueError('Release requires single-replica application roles')
             container = next(c for c in live['spec']['template']['spec']['containers'] if c['name'] == mapping['container'])
             result[role] = {'image': container['image']}
+            env = {e['name']: e.get('value') for e in container.get('env', [])}
             if role == 'api':
-                result[role]['physics_enabled'] = next((e.get('value') for e in container.get('env',[]) if e['name']=='QSIM_PHYSICS_ENABLED'),None)
+                result[role]['physics_enabled'] = env.get('QSIM_PHYSICS_ENABLED')
+                result[role]['gpu_routing_enabled'] = env.get('QSIM_GPU_ROUTING_ENABLED')
             if role in ('api', 'controller'):
-                result[role]['worker_image'] = next((e.get('value') for e in container.get('env', []) if e['name'] == 'QSIM_WORKER_IMAGE'), None)
+                result[role]['worker_image'] = env.get('QSIM_WORKER_IMAGE')
+                result[role]['cuda_worker_image'] = env.get('QSIM_CUDA_WORKER_IMAGE')
+                result[role]['cuda_native_sha256'] = env.get('QSIM_CUDA_NATIVE_SHA256')
+                result[role]['gpu_env'] = {
+                    key: value for key, value in sorted(env.items())
+                    if key.startswith(('QSIM_CUDA_', 'QSIM_GPU_'))
+                }
             if role == 'controller':
-                env = {e['name']: e.get('value') for e in container.get('env', [])}
                 result[role]['dispatch_mode'] = env.get('QSIM_DISPATCH_MODE', 'legacy')
                 result[role]['managed_instance'] = env.get('QSIM_MANAGED_INSTANCE')
         return result
 
-    def apply(self, role, images, sha):
+    def apply(self, role, images, sha, *, cuda_native_sha=None):
         mapping = self.config['roles'][role]
         container = {'name': mapping['container'], 'image': images[ROLES[role]]}
+        has_cuda = CUDA_TARGET in images
+        if has_cuda:
+            if not isinstance(cuda_native_sha, str) or not re.fullmatch(r'[0-9a-f]{64}', cuda_native_sha):
+                raise ValueError('Missing CUDA native module SHA-256')
+        elif cuda_native_sha is not None:
+            raise ValueError('CUDA worker image required with CUDA native SHA-256')
         if role == 'api':
             # The owning hold is already durable before candidate deployment.
-            container['env'] = [{'name':'QSIM_PHYSICS_ENABLED','value':'1','valueFrom':None},
-                                {'name':'QSIM_WORKER_IMAGE','value':images['worker'],'valueFrom':None}]
+            container['env'] = [
+                {'name': 'QSIM_PHYSICS_ENABLED', 'value': '1', 'valueFrom': None},
+                {'name': 'QSIM_WORKER_IMAGE', 'value': images['worker'], 'valueFrom': None},
+            ]
+            if has_cuda:
+                container['env'] += [
+                    {'name': 'QSIM_CUDA_WORKER_IMAGE', 'value': images[CUDA_TARGET], 'valueFrom': None},
+                    {'name': 'QSIM_CUDA_NATIVE_SHA256', 'value': cuda_native_sha, 'valueFrom': None},
+                    {'name': 'QSIM_GPU_ROUTING_ENABLED', 'value': '1', 'valueFrom': None},
+                ]
         if role == 'controller':
             container['env'] = [{'name': 'QSIM_WORKER_IMAGE', 'value': images['worker'], 'valueFrom': None}]
+            if has_cuda:
+                container['env'] += [
+                    {'name': 'QSIM_CUDA_WORKER_IMAGE', 'value': images[CUDA_TARGET], 'valueFrom': None},
+                    {'name': 'QSIM_CUDA_NATIVE_SHA256', 'value': cuda_native_sha, 'valueFrom': None},
+                ]
             if self.managed_instance is not None:
                 container['env'] += [
                     {'name': 'QSIM_DISPATCH_MODE', 'value': self.dispatch_mode, 'valueFrom': None},
@@ -372,7 +399,7 @@ class Deployer:
             raise ValueError('Managed dispatcher readback mismatch')
         return scope
 
-    def rehearse_dispatch_backout(self, sha, images, scope):
+    def rehearse_dispatch_backout(self, sha, images, scope, *, cuda_native_sha=None):
         # With both public and smoke admissions closed, prove the same exact
         # controller can route new work to legacy while retaining managed scope.
         sealed = self.control('seal-smoke', sha)
@@ -381,7 +408,7 @@ class Deployer:
         for mode in ('legacy', 'managed'):
             self.wait_drain(sha)
             self.dispatch_mode = mode
-            self.apply('controller', images, sha)
+            self.apply('controller', images, sha, cuda_native_sha=cuda_native_sha)
             if self.verify_dispatch() != scope:
                 raise ValueError('Managed scope changed during backout rehearsal')
         return {'legacy_route_verified': True, 'managed_route_restored': True, 'scope': scope}
@@ -408,7 +435,8 @@ class Deployer:
         ci_run = github('actions/runs/' + str(run_id))
         if not eligible({'repository': {'full_name': REPOSITORY}, 'workflow_run': ci_run}) or ci_run['head_sha'] != sha:
             raise ValueError('Successful exact-main push CI required')
-        records = validate_bundle(root, sha, cuda_canary=cuda_preflight is not None)
+        records = validate_bundle(root, sha, cuda_canary=True)
+        cuda_native_sha = records[CUDA_TARGET]['native_sha256']
         state_dir = Path(self.config['state_dir'])
         state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         with (state_dir / 'lock').open('w') as lock:
@@ -419,16 +447,23 @@ class Deployer:
                 if previous['status'] != 'verified':
                     raise ValueError('Prior deployment requires operator recovery')
                 if previous['sha'] == sha:
-                    verify_acceptance(previous['acceptance'], sha, worker_image=previous['images']['worker'],
-                                      smoke_owner=self.config['smoke_owner'],
-                                      managed_scope=previous.get('managed_scope'))
+                    previous_images = previous.get('images', {})
+                    verify_acceptance(
+                        previous['acceptance'],
+                        sha,
+                        worker_image=previous_images.get('worker'),
+                        cuda_worker_image=previous_images.get(CUDA_TARGET),
+                        cuda_native_sha=cuda_native_sha,
+                        smoke_owner=self.config['smoke_owner'],
+                        managed_scope=previous.get('managed_scope'),
+                    )
                     if managed_dispatch and previous.get('dispatch_mode') != 'managed':
                         raise ValueError('Release already verified with legacy dispatch; a new exact revision is required')
                     if bool(previous.get('cuda_canary')) != (cuda_preflight is not None):
                         raise ValueError('Release already verified in another mode')
                     if cuda_preflight is not None:
                         verify_cuda_acceptance(previous['cuda_canary'], sha, self.config['smoke_owner'],
-                                               previous['images'][CUDA_TARGET], records[CUDA_TARGET]['native_sha256'])
+                                               previous_images[CUDA_TARGET], cuda_native_sha)
                     return previous
             if not current(sha):
                 raise ValueError('Release superseded')
@@ -472,7 +507,7 @@ class Deployer:
                 receipt['status'] = 'deploying'
                 write_record(receipt_path, receipt)
                 for role in ('controller', 'observer', 'admin', 'api'):
-                    self.apply(role, receipt['images'], sha)
+                    self.apply(role, receipt['images'], sha, cuda_native_sha=cuda_native_sha)
                 if self.dispatch_mode == 'managed':
                     receipt['managed_scope'] = self.verify_dispatch()
                     write_record(receipt_path, receipt)
@@ -482,21 +517,27 @@ class Deployer:
                     receipt['status'] = 'cuda_canary'
                     write_record(receipt_path, receipt)
                     receipt['cuda_canary'] = self.cuda_canary(
-                        sha, receipt['images'][CUDA_TARGET], records[CUDA_TARGET]['native_sha256'],
+                        sha, receipt['images'][CUDA_TARGET], cuda_native_sha,
                         validate_cuda_preflight(cuda_preflight),
                     )
                     self.wait_drain(sha)
                     receipt['status'] = 'deploying'
                     write_record(receipt_path, receipt)
                 verification = json.loads(run(self.config['verify_command'], None, env=evidence_env))
-                verify_acceptance(verification, sha, worker_image=receipt['images']['worker'],
-                                  smoke_owner=self.config['smoke_owner'],
-                                  managed_scope=receipt.get('managed_scope'))
+                verify_acceptance(
+                    verification,
+                    sha,
+                    worker_image=receipt['images']['worker'],
+                    cuda_worker_image=receipt['images'][CUDA_TARGET],
+                    cuda_native_sha=cuda_native_sha,
+                    smoke_owner=self.config['smoke_owner'],
+                    managed_scope=receipt.get('managed_scope'),
+                )
                 receipt['acceptance'] = verification
                 self.wait_drain(sha)
                 if self.dispatch_mode == 'managed' and old_mode != 'managed':
                     receipt['dispatch_backout'] = self.rehearse_dispatch_backout(
-                        sha, receipt['images'], receipt['managed_scope'])
+                        sha, receipt['images'], receipt['managed_scope'], cuda_native_sha=cuda_native_sha)
                 if not current(sha):
                     raise ValueError('Release superseded before admission open; hold retained')
                 receipt['status'] = 'acceptance_passed'
@@ -530,7 +571,7 @@ def validate_cuda_preflight(value):
     return {'observed_at': int(match[1]), 'catalog_sha256': match[2], 'policy_revision': match[3]}
 
 
-def verify_managed_receipt(record, image, identifier, owner, *, gpus=0, memory=4, storage=0):
+def verify_managed_receipt(record, image, identifier, owner, *, gpus=0, memory=4, storage=0, allow_cloud=False):
     scope, name = record.get('managed_scope'), record.get('managed_name')
     job_id = record.get('managed_id')
     allocation = record.get('allocation', {})
@@ -541,14 +582,22 @@ def verify_managed_receipt(record, image, identifier, owner, *, gpus=0, memory=4
                        for value in (terminal, retired, allocation.get('observed_at')))
             or not terminal < retired <= time.time() or not allocation['observed_at'] < retired
             or allocation.get('worker_image') != image
-            or allocation.get('runtime_digest') != image.rsplit('@', 1)[-1]
-            or type(allocation.get('gpus')) not in (int, float) or allocation['gpus'] != gpus
-            or any(not isinstance(allocation.get(key), str) or not allocation[key]
-                   for key in ('pod_uid', 'hostname', 'cluster'))
-            or any(type(allocation.get(key)) not in (int, float) or not minimum <= allocation[key] < float('inf')
-                   for key, minimum in (('cpus', 2), ('memory_bytes', memory * 10**9),
-                                        ('storage_bytes', storage * 10**9)))):
+            or type(allocation.get('gpus')) not in (int, float) or allocation['gpus'] != gpus):
         raise ValueError('Managed job allocation or retirement mismatch')
+    is_cloud = allocation.get('allocation_kind') == 'cloud_managed'
+    if is_cloud:
+        if (not allow_cloud
+                or not isinstance(allocation.get('provider'), str) or not allocation['provider']
+                or not isinstance(allocation.get('cluster'), str) or not allocation['cluster']):
+            raise ValueError('Managed cloud job allocation mismatch')
+    else:
+        if (allocation.get('runtime_digest') != image.rsplit('@', 1)[-1]
+                or any(not isinstance(allocation.get(key), str) or not allocation[key]
+                       for key in ('pod_uid', 'hostname', 'cluster'))
+                or any(type(allocation.get(key)) not in (int, float) or not minimum <= allocation[key] < float('inf')
+                       for key, minimum in (('cpus', 2), ('memory_bytes', memory * 10**9),
+                                            ('storage_bytes', storage * 10**9)))):
+            raise ValueError('Managed job allocation or retirement mismatch')
     if not re.fullmatch(rf'[a-z0-9-]+-{job_id}(?:-[a-z0-9]{{4,8}})?', allocation['cluster']):
         raise ValueError('Managed job allocation ID mismatch')
     name_digest = hashlib.sha256(json.dumps([scope, identifier, owner], sort_keys=True,
@@ -604,75 +653,196 @@ PHYSICS_CASES = {
     'scqubits_export_for_lindblad':('scqubits','export_for_lindblad'),
     'scqubits_export_lindblad':('lindblad','spectrum'), 'josim_sfq':('josim','transient')}
 SMOKE_CASES = CIRCUIT_CASES | set(PHYSICS_CASES)
+GPU_CASES = frozenset({'qsim_qasm3_26q_gpu_probability'})
+
+_GPU_TELEMETRY_KEYS = frozenset({
+    'tier_id', 'native_module', 'native_sha256', 'accelerator_model', 'compute_capability',
+    'vram_total_mib', 'vram_free_before_mib', 'vram_free_after_mib', 'rss_peak_kib',
+    'compile_seconds', 'execution_seconds', 'elapsed_seconds',
+})
+_GPU_UUID_RE = re.compile(r'(?:^|[^A-Za-z0-9])(?:MIG-)?GPU-[0-9a-fA-F]{4,}(?:-[0-9a-fA-F]+)*', re.IGNORECASE)
+_STD_UUID_RE = re.compile(r'[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}')
+_PCI_BUS_RE = re.compile(
+    r'(?:^|[^0-9a-fA-F])(?:[0-9a-fA-F]{4}[:._-])?[0-9a-fA-F]{2}[:._-][0-9a-fA-F]{2}\.[0-7](?:$|[^0-9a-fA-F])'
+)
 
 
-def verify_acceptance(evidence, sha, *, require_physics=True, worker_image=None, smoke_owner=None, managed_scope=None):
-    if (type(evidence) is not dict or evidence.get('sha')!=sha
+def _verify_gpu_telemetry_record(telemetry, expected_tier, expected_native_sha):
+    if type(telemetry) is not dict or set(telemetry) != _GPU_TELEMETRY_KEYS:
+        raise ValueError('Complete GPU acceptance telemetry required')
+    encoded = json.dumps(telemetry, sort_keys=True, separators=(',', ':'), allow_nan=False).encode('utf-8')
+    if len(encoded) > 4096:
+        raise ValueError('Oversized GPU acceptance telemetry')
+    model = telemetry['accelerator_model']
+    if (telemetry['tier_id'] != expected_tier
+            or telemetry['native_module'] != 'qsimcirq.qsim_cuda'
+            or telemetry['native_sha256'] != expected_native_sha
+            or not isinstance(model, str) or not re.fullmatch(r'[A-Za-z0-9 _./+-]{1,128}', model)
+            or 'v100' in model.lower()
+            or _GPU_UUID_RE.search(model) is not None
+            or _STD_UUID_RE.search(model) is not None
+            or _PCI_BUS_RE.search(model) is not None):
+        raise ValueError('GPU acceptance telemetry identity mismatch')
+    cc = telemetry['compute_capability']
+    vram_total = telemetry['vram_total_mib']
+    if (type(cc) not in (int, float) or not 8.0 <= cc < 100.0
+            or type(vram_total) not in (int, float) or not 0.0 < vram_total < float('inf')
+            or type(telemetry['rss_peak_kib']) is not int or telemetry['rss_peak_kib'] < 0):
+        raise ValueError('GPU acceptance telemetry numeric bounds mismatch')
+    for key in ('vram_free_before_mib', 'vram_free_after_mib'):
+        value = telemetry[key]
+        if type(value) not in (int, float) or not 0.0 <= value <= vram_total:
+            raise ValueError('GPU acceptance VRAM telemetry mismatch')
+    for key in ('compile_seconds', 'execution_seconds', 'elapsed_seconds'):
+        value = telemetry[key]
+        if type(value) not in (int, float) or not 0.0 <= value < float('inf'):
+            raise ValueError('GPU acceptance timing telemetry mismatch')
+
+
+def verify_acceptance(
+    evidence,
+    sha,
+    *,
+    require_physics=True,
+    require_gpu=True,
+    worker_image=None,
+    cuda_worker_image=None,
+    cuda_native_sha=None,
+    smoke_owner=None,
+    managed_scope=None,
+):
+    if (type(evidence) is not dict or evidence.get('sha') != sha
             or evidence.get('controller_progress') is not True
-            or evidence.get('roles_healthy')!=sorted(ROLES)
+            or evidence.get('roles_healthy') != sorted(ROLES)
             or type(evidence.get('cases')) is not dict
             or any(value is not True for value in evidence['cases'].values())):
         raise ValueError('Complete exact-release live acceptance required')
-    if type(evidence.get('schema',1)) is int and evidence.get('schema',1)==1:
-        if require_physics or managed_scope is not None or set(evidence['cases'])!=CIRCUIT_CASES:
+    schema = evidence.get('schema', 1)
+    if type(schema) is not int:
+        raise ValueError('Invalid acceptance schema')
+    if schema == 1:
+        if require_physics or require_gpu or managed_scope is not None or set(evidence['cases']) != CIRCUIT_CASES:
             raise ValueError('Historical circuit evidence cannot qualify physics')
         return
-    image=evidence.get('worker_image')
-    if (type(evidence.get('schema')) is not int or evidence['schema'] not in (2,3)
-            or evidence.get('matrix')!='cpu-physics-v1' or evidence.get('gpu_cells')!=[]
-            or set(evidence['cases'])!=SMOKE_CASES or type(evidence.get('jobs')) is not dict
-            or set(evidence['jobs'])!=SMOKE_CASES or not isinstance(image,str)
-            or not re.fullmatch(r'[^\s@]+@sha256:[0-9a-f]{64}',image)
-            or (worker_image is not None and image!=worker_image)):
-        raise ValueError('Complete versioned CPU physics acceptance required')
-    ids=set();native_ids=set();owners=set();managed_ids=set();managed_pods=set()
-    for name,record in evidence['jobs'].items():
-        engine,operation=PHYSICS_CASES.get(name,(name.split('_')[0],
-            'basis_probabilities' if name.endswith('probability') else 'sample'))
-        physics=name not in CIRCUIT_CASES
-        if type(record) is not dict:raise ValueError('Invalid acceptance member')
-        identifier=record.get('id');cluster=record.get('cluster');native=record.get('native_job_id')
-        if (not isinstance(identifier,str) or not re.fullmatch(r'[0-9a-f]{32}',identifier)
+    if schema in (2, 3) and require_gpu:
+        raise ValueError('Schema 4 CPU and GPU acceptance required')
+    if schema not in (2, 3, 4):
+        raise ValueError('Unsupported acceptance schema')
+    image = evidence.get('worker_image')
+    if (not isinstance(image, str)
+            or not re.fullmatch(r'[^\s@]+@sha256:[0-9a-f]{64}', image)
+            or (worker_image is not None and image != worker_image)):
+        raise ValueError('Acceptance worker image mismatch')
+    if schema in (2, 3):
+        if (evidence.get('matrix') != 'cpu-physics-v1' or evidence.get('gpu_cells') != []
+                or set(evidence['cases']) != SMOKE_CASES or type(evidence.get('jobs')) is not dict
+                or set(evidence['jobs']) != SMOKE_CASES):
+            raise ValueError('Complete versioned CPU physics acceptance required')
+        cuda_image = None
+        native_sha = None
+    else:
+        cuda_image = evidence.get('cuda_worker_image')
+        native_sha = evidence.get('cuda_native_sha')
+        expected_cases = SMOKE_CASES | GPU_CASES
+        if (evidence.get('matrix') != 'cpu-physics-gpu-v1'
+                or evidence.get('gpu_cells') != sorted(GPU_CASES)
+                or evidence.get('public_redaction_verified') is not True
+                or set(evidence['cases']) != expected_cases
+                or type(evidence.get('jobs')) is not dict
+                or set(evidence['jobs']) != expected_cases
+                or not isinstance(cuda_image, str)
+                or not re.fullmatch(r'[^\s@]+@sha256:[0-9a-f]{64}', cuda_image)
+                or (cuda_worker_image is not None and cuda_image != cuda_worker_image)
+                or not isinstance(native_sha, str)
+                or not re.fullmatch(r'[0-9a-f]{64}', native_sha)
+                or (cuda_native_sha is not None and native_sha != cuda_native_sha)):
+            raise ValueError('Complete schema 4 CPU physics and GPU acceptance required')
+    ids = set()
+    native_ids = set()
+    owners = set()
+    managed_ids = set()
+    managed_pods = set()
+    for name, record in evidence['jobs'].items():
+        gpu_case = name in GPU_CASES
+        physics = name in PHYSICS_CASES
+        if gpu_case:
+            engine, operation = 'qsim', 'basis_probabilities'
+            expected_image = cuda_image
+            expected_profile_id = 'qsim-gpu-26q-v1'
+        else:
+            engine, operation = PHYSICS_CASES.get(
+                name, (name.split('_')[0], 'basis_probabilities' if name.endswith('probability') else 'sample'))
+            expected_image = image
+            expected_profile_id = 'physics-cpu-v1' if physics else 'circuit'
+        if type(record) is not dict:
+            raise ValueError('Invalid acceptance member')
+        identifier = record.get('id')
+        cluster = record.get('cluster')
+        native = record.get('native_job_id')
+        if (not isinstance(identifier, str) or not re.fullmatch(r'[0-9a-f]{32}', identifier)
                 or identifier in ids
-                or not isinstance(record.get('owner'),str) or not record['owner']
-                or record.get('source_sha')!=sha or record.get('worker_image')!=image
-                or record.get('engine')!=engine or record.get('operation')!=operation
-                or record.get('native_status')!='SUCCEEDED' or record.get('cleaned') is not True
+                or not isinstance(record.get('owner'), str) or not record['owner']
+                or record.get('source_sha') != sha or record.get('worker_image') != expected_image
+                or record.get('engine') != engine or record.get('operation') != operation
+                or record.get('native_status') != 'SUCCEEDED' or record.get('cleaned') is not True
                 or record.get('mathematics_verified') is not True
-                or record.get('profile_id')!=('physics-cpu-v1' if physics else 'circuit')):
+                or record.get('profile_id') != expected_profile_id):
             raise ValueError('Acceptance identity/native/math mismatch')
-        for key in ('request_sha256','result_sha256'):
-            if not isinstance(record.get(key),str) or not re.fullmatch(r'[0-9a-f]{64}',record[key]):
+        for key in ('request_sha256', 'result_sha256'):
+            if not isinstance(record.get(key), str) or not re.fullmatch(r'[0-9a-f]{64}', record[key]):
                 raise ValueError('Missing acceptance digest')
-        context=record.get('context_sha256')
-        if (physics and (not isinstance(context,str) or not re.fullmatch(r'[0-9a-f]{64}',context))) or (not physics and context is not None):
+        context = record.get('context_sha256')
+        has_context = physics or gpu_case
+        if ((has_context and (not isinstance(context, str) or not re.fullmatch(r'[0-9a-f]{64}', context)))
+                or (not has_context and context is not None)):
             raise ValueError('Acceptance profile context mismatch')
-        allocation=record.get('allocation',{})
-        if type(allocation) is not dict or allocation.get('worker_image') != image or allocation.get('backend') != 'cpu':
+        allocation = record.get('allocation', {})
+        expected_backend = 'cuda' if gpu_case else 'cpu'
+        if (type(allocation) is not dict or allocation.get('worker_image') != expected_image
+                or allocation.get('backend') != expected_backend):
             raise ValueError('Acceptance native allocation mismatch')
-        if record.get('execution_mode') == 'managed':
-            managed = verify_managed_receipt(record, image, identifier, record['owner'])
+        if gpu_case:
+            if record.get('execution_mode') != 'managed':
+                raise ValueError('GPU acceptance requires Managed Jobs evidence')
+            managed = verify_managed_receipt(
+                record, cuda_image, identifier, record['owner'], gpus=1, memory=16, storage=30)
             if managed_scope is not None and managed[0] != managed_scope:
                 raise ValueError('Managed acceptance authority mismatch')
-            if evidence['schema'] != 3 or managed in managed_ids or allocation['pod_uid'] in managed_pods:
+            if managed in managed_ids or allocation['pod_uid'] in managed_pods:
+                raise ValueError('Managed acceptance member is duplicated or unversioned')
+            _verify_gpu_telemetry_record(record.get('gpu_telemetry'), expected_profile_id, native_sha)
+            managed_ids.add(managed)
+            managed_pods.add(allocation['pod_uid'])
+        elif record.get('execution_mode') == 'managed':
+            if record.get('gpu_telemetry') is not None:
+                raise ValueError('Unexpected GPU telemetry on CPU acceptance member')
+            managed = verify_managed_receipt(record, image, identifier, record['owner'], gpus=0)
+            if managed_scope is not None and managed[0] != managed_scope:
+                raise ValueError('Managed acceptance authority mismatch')
+            if schema not in (3, 4) or managed in managed_ids or allocation['pod_uid'] in managed_pods:
                 raise ValueError('Managed acceptance member is duplicated or unversioned')
             managed_ids.add(managed)
             managed_pods.add(allocation['pod_uid'])
         else:
+            if record.get('gpu_telemetry') is not None:
+                raise ValueError('Unexpected GPU telemetry on CPU acceptance member')
             if managed_scope is not None:
                 raise ValueError('Managed Jobs evidence required for every release case')
             if (record.get('execution_mode') not in (None, 'legacy')
-                    or not isinstance(cluster,str) or not re.fullmatch(r'qs-[0-9a-f]{20}',cluster)
-                    or type(native) is not int or native<1 or (cluster,native) in native_ids):
+                    or not isinstance(cluster, str) or not re.fullmatch(r'qs-[0-9a-f]{20}', cluster)
+                    or type(native) is not int or native < 1 or (cluster, native) in native_ids):
                 raise ValueError('Legacy acceptance native identity mismatch')
-            if any(type(allocation.get(key)) not in (int,float) or not low<=allocation[key]<float('inf')
-                   for key,low in (('cpus',2),('memory_gib',4))):
+            if (any(type(allocation.get(key)) not in (int, float) or not low <= allocation[key] < float('inf')
+                    for key, low in (('cpus', 2), ('memory_gib', 4)))
+                    or (allocation.get('gpus') is not None
+                        and (type(allocation['gpus']) not in (int, float) or allocation['gpus'] != 0))):
                 raise ValueError('Legacy acceptance native allocation mismatch')
-            native_ids.add((cluster,native))
-        ids.add(identifier);owners.add(record['owner'])
-    if evidence['schema'] == 3 and not managed_ids:
+            native_ids.add((cluster, native))
+        ids.add(identifier)
+        owners.add(record['owner'])
+    if schema in (3, 4) and not managed_ids:
         raise ValueError('Managed acceptance requires a managed member')
-    if len(owners)!=1 or (smoke_owner is not None and owners!={smoke_owner}):
+    if len(owners) != 1 or (smoke_owner is not None and owners != {smoke_owner}):
         raise ValueError('Acceptance owner mismatch')
 
 
@@ -684,7 +854,7 @@ def publish_version(config, sha, version):
     record = json.loads((Path(config['state_dir']) / (sha + '.json')).read_text())
     if record['sha'] != sha or record['status'] != 'verified':
         raise ValueError('Verified captured deployment required')
-    verify_acceptance(record['acceptance'], sha, require_physics=False)
+    verify_acceptance(record['acceptance'], sha, require_physics=False, require_gpu=False)
     # gh reads credentials from the local environment; notes contain no inventory.
     tag = 'refs/tags/' + version
     existing = json.loads(run(['gh', 'api', 'repos/' + REPOSITORY + '/git/matching-refs/tags/' + version]))
@@ -695,9 +865,15 @@ def publish_version(config, sha, version):
     else:
         run(['gh', 'api', '--method', 'POST', 'repos/' + REPOSITORY + '/git/refs',
              '-f', 'ref=' + tag, '-f', 'sha=' + sha])
+    acc_schema = record['acceptance'].get('schema', 1)
+    if acc_schema == 4:
+        matrix_note = '\nCircuit, CPU physics, and GPU routing matrices passed live acceptance.\n'
+    elif acc_schema in (2, 3):
+        matrix_note = '\nCircuit and CPU physics matrices passed live acceptance.\n'
+    else:
+        matrix_note = '\nHistorical circuit-only acceptance; physics was not qualified.\n'
     notes = ('Verified deployment of ' + sha + '.\n\nCI: https://github.com/' + REPOSITORY +
-             '/actions/runs/' + record['ci_run'] + ('\nCircuit and CPU physics matrices passed live acceptance.\n'
-             if record['acceptance'].get('schema') in (2, 3) else '\nHistorical circuit-only acceptance; physics was not qualified.\n'))
+             '/actions/runs/' + record['ci_run'] + matrix_note)
     # Creating a release is explicit. Existing releases are never edited or retagged.
     tags = run(['gh', 'api', '--paginate', 'repos/' + REPOSITORY + '/releases', '--jq', '.[].tag_name']).splitlines()
     if version in tags:
@@ -741,6 +917,8 @@ def main():
                 public['managed_cases_verified'] = len(receipt['acceptance']['jobs'])
                 if 'dispatch_backout' in receipt:
                     public['dispatch_backout_verified'] = True
+            if receipt['acceptance'].get('schema') == 4:
+                public['gpu_cases_verified'] = len(receipt['acceptance'].get('gpu_cells', []))
             if 'cuda_canary' in receipt:
                 public['held_cuda_verified'] = True
             Path('release-receipt.json').write_text(json.dumps(public) + '\n')

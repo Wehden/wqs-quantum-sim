@@ -17,9 +17,103 @@ import numpy as np
 from tools.cd import release
 
 
-def cases(exported=None):
+def cases(exported=None, *, include_gpu=True):
     from qsim.release_probe import release_cases
-    return release_cases(exported)
+    return release_cases(exported, include_gpu=include_gpu)
+
+
+_GPU_PUBLIC_SUMMARY_KEYS = frozenset({
+    'engine', 'importer', 'input_format', 'operation', 'qubits', 'bitstrings',
+    'bit_order', 'probabilities', 'precision', 'compile_seconds',
+    'execution_seconds', 'elapsed_seconds',
+})
+_PUBLIC_JOB_KEYS = frozenset({'id', 'name', 'status', 'created', 'updated', 'error', 'summary'})
+_FORBIDDEN_PUBLIC_KEYS = frozenset({
+    'telemetry', 'gpu_telemetry', 'gpu_telemetry_json', 'profile_json',
+    'execution_context', 'worker_profile', 'worker_image', 'cuda_worker_image',
+    'native_module', 'native_sha256', 'accelerator_model', 'accelerators',
+    'compute_capability', 'vram_total_mib', 'vram_free_before_mib',
+    'vram_free_after_mib', 'rss_peak_kib', 'pod_uid', 'hostname', 'cluster',
+    'managed_id', 'managed_name', 'managed_scope', 'managed_image',
+    'runtime_digest', 'infra', 'node_name', 'gpu_uuid', 'pci_bus',
+})
+_FORBIDDEN_PUBLIC_VALUE_RE = re.compile(
+    r'@sha256:[0-9a-f]{64}|qsim_cuda|(?:MIG-)?GPU-[0-9a-fA-F]{4,}'
+    r'|\b(?:V100|RTX3060|RTX5060TI|RTX5080|A100)\b'
+    r'|(?:^|[^0-9a-fA-F])(?:[0-9a-fA-F]{4}:)?[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7](?:$|[^0-9a-fA-F])',
+    re.IGNORECASE,
+)
+
+
+def _verify_public_redaction(state, *, is_gpu=False):
+    if type(state) is not dict or not set(state) <= _PUBLIC_JOB_KEYS:
+        raise ValueError('Public job response leaked unexpected top-level fields')
+
+    def walk(value):
+        if isinstance(value, dict):
+            for key, item in value.items():
+                if not isinstance(key, str) or key in _FORBIDDEN_PUBLIC_KEYS:
+                    raise ValueError('Public job response leaked private metadata key')
+                if key == 'bitstrings' and isinstance(item, list):
+                    continue
+                walk(item)
+        elif isinstance(value, list):
+            for item in value:
+                walk(item)
+        elif isinstance(value, str):
+            if _FORBIDDEN_PUBLIC_VALUE_RE.search(value) is not None:
+                raise ValueError('Public job response leaked private infrastructure metadata')
+
+    walk(state)
+    if is_gpu and state.get('status') == 'SUCCEEDED':
+        summary = state.get('summary')
+        if type(summary) is not dict or set(summary) != _GPU_PUBLIC_SUMMARY_KEYS:
+            raise ValueError('Public GPU job summary did not match allowlisted schema')
+
+
+def _verify_qsim_gpu_reference(body, summary, artifact, *, name='qsim_qasm3_26q_gpu_probability'):
+    if name != 'qsim_qasm3_26q_gpu_probability':
+        raise ValueError('Unknown GPU acceptance case')
+    if len(artifact) > 9 * 1024**2:
+        raise ValueError('Oversized GPU smoke artifact')
+    if (not isinstance(summary, dict)
+            or not str(summary.get('engine', '')).startswith('qsim ')
+            or summary.get('operation') != 'basis_probabilities'
+            or summary.get('input_format') != 'qasm3'
+            or summary.get('qubits') != 26
+            or summary.get('bit_order') != body.get('bit_order', 'big')
+            or summary.get('bitstrings') != body['bitstrings']
+            or summary.get('precision') != 'single'):
+        raise ValueError('GPU smoke summary metadata mismatch')
+    with zipfile.ZipFile(io.BytesIO(artifact)) as archive:
+        members = archive.infolist()
+        if (len(members) != 2 or {m.filename for m in members} != {'bitstrings.npy', 'probabilities.npy'}
+                or any(m.flag_bits & 1 for m in members)
+                or sum(m.file_size for m in members) > 2 * 1024**2):
+            raise ValueError('Invalid GPU smoke artifact archive')
+    ref_path = Path(__file__).resolve().parents[2] / 'qsim' / 'cuda_release_reference.json'
+    reference = json.loads(ref_path.read_text())
+    ref_scaled = np.asarray(reference['probabilities_scale_2_26'], dtype=np.float64)
+    ref_raw = ref_scaled / float(1 << 26)
+    with np.load(io.BytesIO(artifact), allow_pickle=False) as arrays:
+        if set(arrays.files) != {'bitstrings', 'probabilities'}:
+            raise ValueError('Unexpected GPU smoke NPZ fields')
+        if arrays['bitstrings'].tolist() != body['bitstrings']:
+            raise ValueError('GPU smoke bitstrings mismatch')
+        probabilities = arrays['probabilities']
+        if (probabilities.shape != (64,) or probabilities.dtype != np.dtype('float64')
+                or not np.all(np.isfinite(probabilities))
+                or np.any(probabilities < 0.0) or np.any(probabilities > 1.001)):
+            raise ValueError('Invalid GPU smoke probabilities')
+        summary_probs = np.asarray(summary.get('probabilities'), dtype=np.float64)
+        if (summary_probs.shape != (64,)
+                or not np.allclose(summary_probs, probabilities, rtol=1e-12, atol=1e-15)):
+            raise ValueError('GPU smoke summary/artifact probabilities mismatch')
+        if not np.allclose(probabilities * float(1 << 26), ref_scaled, atol=1e-3, rtol=3e-3):
+            raise ValueError('GPU smoke scaled probability parity mismatch')
+        if not np.all(np.abs(probabilities - ref_raw) <= 2e-6 + 2e-4 * np.abs(ref_raw)):
+            raise ValueError('GPU smoke raw probability parity mismatch')
+    return {'reference_sha256': reference['source_artifact_sha256']}
 
 
 def verify_physics_result(body, summary, artifact, *, name, related):
@@ -182,6 +276,12 @@ def verify_physics_result(body, summary, artifact, *, name, related):
 def verify_result(body, summary, artifact, *, name=None, related=None):
     if body['engine'] in ('lindblad','scqubits','josim'):
         return verify_physics_result(body,summary,artifact,name=name,related=related or {})
+    if (name in release.GPU_CASES
+            or (name is None and body.get('engine') == 'qsim' and body.get('input_format') == 'qasm3'
+                and body.get('operation') == 'basis_probabilities'
+                and isinstance(body.get('bitstrings'), list) and body['bitstrings']
+                and len(body['bitstrings'][0]) == 26)):
+        return _verify_qsim_gpu_reference(body, summary, artifact, name=name or 'qsim_qasm3_26q_gpu_probability')
     if not summary.get('engine', '').startswith(body['engine'] + ' ') or summary.get('operation') != body['operation']:
         raise ValueError('Engine or operation mismatch')
     with zipfile.ZipFile(io.BytesIO(artifact)) as archive:
@@ -222,6 +322,8 @@ class Acceptance:
         self.http = urllib.request.build_opener(NoRedirect)
         self.jobs = {}
         self.worker_image = None
+        self.cuda_worker_image = None
+        self.cuda_native_sha = None
         self.receipt_path = Path(config['state_dir']) / ('acceptance-' + sha + '.json')
 
     def kube(self, *args, timeout=30):
@@ -249,6 +351,10 @@ class Acceptance:
                 'python', '-m', 'qsim.release_probe', '--release', self.sha,
                 '--owner', self.config['smoke_owner'], '--jobs', json.dumps(self.jobs),
                 '--worker-image', self.worker_image]
+        if self.cuda_worker_image is not None:
+            args += ['--cuda-worker-image', self.cuda_worker_image]
+        if self.cuda_native_sha is not None:
+            args += ['--cuda-native-sha', self.cuda_native_sha]
         if native:
             args.append('--native')
         while True:
@@ -257,7 +363,12 @@ class Acceptance:
                 return result
             time.sleep(2)
 
-    def roles(self, expected):
+    def roles(self, expected, *, cuda_native_sha=None):
+        native_sha = cuda_native_sha if cuda_native_sha is not None else self.cuda_native_sha
+        cuda_image = expected.get(release.CUDA_TARGET)
+        if (not isinstance(cuda_image, str) or not re.fullmatch(r'.+@sha256:[a-f0-9]{64}', cuda_image)
+                or not isinstance(native_sha, str) or not re.fullmatch(r'[0-9a-f]{64}', native_sha)):
+            raise ValueError('Immutable CUDA worker image and native SHA required')
         for role, mapping in self.config['roles'].items():
             deployment = json.loads(self.kube('get', 'deployment', mapping['deployment'], '-o', 'json'))
             spec, status = deployment['spec'], deployment.get('status', {})
@@ -265,13 +376,22 @@ class Acceptance:
             if not re.fullmatch(r'.+@sha256:[a-f0-9]{64}', image):
                 raise ValueError('Immutable expected image required')
             containers = {c['name']: c for c in spec['template']['spec']['containers']}
-            if role == 'api':
-                environment = {e['name']:e.get('value') for e in containers[mapping['container']].get('env',[])}
-                if environment.get('QSIM_PHYSICS_ENABLED')!='1':raise ValueError('Physics matrix not staged')
             if role in ('api', 'controller'):
                 environment = {e['name']: e.get('value') for e in containers[mapping['container']].get('env', [])}
                 if environment.get('QSIM_WORKER_IMAGE') != expected['worker']:
-                    raise ValueError(('API' if role == 'api' else 'Controller')+' worker image mismatch')
+                    raise ValueError(('API' if role == 'api' else 'Controller') + ' worker image mismatch')
+                if environment.get('QSIM_CUDA_WORKER_IMAGE') != cuda_image:
+                    raise ValueError(('API' if role == 'api' else 'Controller') + ' CUDA worker image mismatch')
+                if environment.get('QSIM_CUDA_NATIVE_SHA256') != native_sha:
+                    raise ValueError(('API' if role == 'api' else 'Controller') + ' CUDA native SHA mismatch')
+            if role == 'api':
+                if environment.get('QSIM_PHYSICS_ENABLED') != '1':
+                    raise ValueError('Physics matrix not staged')
+                if environment.get('QSIM_GPU_ROUTING_ENABLED') != '1':
+                    raise ValueError('GPU routing not enabled on API')
+                if (environment.get('QSIM_GPU_28Q_ENABLED', '0') == '1'
+                        or environment.get('QSIM_GPU_30Q_ENABLED', '0') == '1'):
+                    raise ValueError('Increment 2 GPU tiers must remain disabled on Increment 1 API')
             if (spec.get('replicas') != 1 or status.get('observedGeneration', 0) < deployment['metadata']['generation']
                     or any(status.get(k) != 1 for k in ('replicas', 'readyReplicas', 'updatedReplicas', 'availableReplicas'))
                     or containers[mapping['container']]['image'] != image):
@@ -296,15 +416,23 @@ class Acceptance:
         try:
             return self._execute()
         except BaseException:
-            release.write_record(self.receipt_path, {'schema':2,'sha':self.sha,'status':'failed','job_ids':self.jobs})
+            release.write_record(self.receipt_path, {'schema':4,'sha':self.sha,'status':'failed','job_ids':self.jobs})
             raise
 
     def _execute(self):
         ledger = json.loads((Path(self.config['state_dir']) / 'deployment.json').read_text())
         if ledger['sha'] != self.sha or ledger['status'] != 'deploying':
             raise ValueError('Matching active deployment ledger required')
-        self.worker_image=ledger['images']['worker']
-        self.roles(ledger['images'])
+        images = ledger.get('images', {})
+        artifacts = ledger.get('artifacts', {})
+        self.worker_image = images.get('worker')
+        self.cuda_worker_image = images.get(release.CUDA_TARGET)
+        self.cuda_native_sha = artifacts.get(release.CUDA_TARGET, {}).get('native_sha256')
+        if (not isinstance(self.worker_image, str)
+                or not isinstance(self.cuda_worker_image, str)
+                or not isinstance(self.cuda_native_sha, str)):
+            raise ValueError('Complete 4-target deployment ledger required')
+        self.roles(images, cuda_native_sha=self.cuda_native_sha)
         if json.loads(self.request('/api/me')).get('id') != self.config['smoke_owner']:
             raise ValueError('Smoke credential owner mismatch')
         if json.loads(self.request('/readyz')).get('status') != 'ready':
@@ -323,7 +451,7 @@ class Acceptance:
                     body=related['scqubits_export_for_lindblad']['metadata']['lindblad_request']
                     pending[name]=body
                 if name not in self.jobs:
-                    release.write_record(self.receipt_path, {'schema':2,'sha':self.sha,'status':'submitting',
+                    release.write_record(self.receipt_path, {'schema':4,'sha':self.sha,'status':'submitting',
                         'nonce':nonce,'next_case':name,'jobs':self.jobs})
                     submitted = time.monotonic()
                     job=json.loads(self.request('/api/jobs',body,f'release:{self.sha}:{nonce}:{name}'))['id']
@@ -334,10 +462,11 @@ class Acceptance:
                     if not re.fullmatch(r'[0-9a-f]{32}',job) or job in self.jobs.values():
                         raise ValueError('Invalid smoke job identity')
                     self.jobs[name]=job
-                    release.write_record(self.receipt_path,{'schema':2,'sha':self.sha,'status':'checking','nonce':nonce,'jobs':self.jobs})
+                    release.write_record(self.receipt_path,{'schema':4,'sha':self.sha,'status':'checking','nonce':nonce,'jobs':self.jobs})
                 job=self.jobs[name]
                 state=json.loads(self.request('/api/jobs/'+job))
                 if state.get('id')!=job:raise ValueError('Job identity mismatch')
+                _verify_public_redaction(state, is_gpu=(name in release.GPU_CASES))
                 if state['status'] in ('FAILED','CANCELLED'):raise ValueError('Smoke job failed')
                 if state['status']=='SUCCEEDED':
                     if name=='lindblad_mc_repeat' and 'lindblad_evolve_mc' not in related:continue
@@ -356,23 +485,30 @@ class Acceptance:
             after = self.probe(native=True)
         if after['heartbeat'] <= before['heartbeat'] or after.get('native_succeeded') is not True:
             raise ValueError('No controller/native progress')
-        self.roles(ledger['images'])
+        self.roles(images, cuda_native_sha=self.cuda_native_sha)
         records=after.get('jobs',{})
         if set(records)!=set(cases()):raise ValueError('Missing named native evidence')
         for name,record in records.items():
             if record.get('owner')!=self.config['smoke_owner'] or record.get('result_sha256')!=digests[name]:
                 raise ValueError('Native/HTTP result owner or digest mismatch')
             record['mathematics_verified']=True
-        schema = 3 if any(r.get('execution_mode') == 'managed' for r in records.values()) else 2
-        result={'schema':schema,'matrix':'cpu-physics-v1','gpu_cells':[], 'sha':self.sha,
-                'worker_image':self.worker_image,'roles_healthy':sorted(release.ROLES),
-                'controller_progress':True,'cases':{name:True for name in cases()},'jobs':records}
-        if schema == 3:
-            result['api_timings'] = {
-                'method': 'POST through polled terminal state and verified NPZ',
-                'cases': timings,
-            }
-        release.verify_acceptance(result,self.sha,worker_image=self.worker_image,smoke_owner=self.config['smoke_owner'])
+        gpu_cells = sorted(name for name in cases() if name in release.GPU_CASES)
+        result={'schema':4,'matrix':'cpu-physics-gpu-v1','gpu_cells':gpu_cells,'sha':self.sha,
+                'worker_image':self.worker_image,'cuda_worker_image':self.cuda_worker_image,
+                'cuda_native_sha':self.cuda_native_sha,'roles_healthy':sorted(release.ROLES),
+                'controller_progress':True,'public_redaction_verified':True,
+                'cases':{name:True for name in cases()},'jobs':records,
+                'api_timings':{
+                    'method':'POST through polled terminal state and verified NPZ',
+                    'cases':timings,
+                }}
+        release.verify_acceptance(
+            result, self.sha,
+            worker_image=self.worker_image,
+            cuda_worker_image=self.cuda_worker_image,
+            cuda_native_sha=self.cuda_native_sha,
+            smoke_owner=self.config['smoke_owner'],
+        )
         release.write_record(self.receipt_path,{**result,'job_ids':self.jobs,'status':'verified'})
         return result
 
