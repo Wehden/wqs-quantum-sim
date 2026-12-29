@@ -195,7 +195,7 @@ def test_parent_pins_all_write_and_transfer_code():
     jobs = workflow["jobs"]
     pins = {
         "attempt": "b1e3e7fa184de2630a5fc0e4d122dcc54773f39a",
-        "image-attempt": "efb2eac7a47c2831b8ffe7ffc403e71da523c9ea",
+        "image-attempt": "23623358d3658d341ed5369d332d96a2cfc44248",
     }
     assert {name for name, job in jobs.items() if job.get("permissions", {}).get("actions") == "write"} == set(
         pins
