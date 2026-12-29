@@ -11,12 +11,39 @@ import time
 
 OBSERVER_REFRESH_PENDING = 'observer_refresh_pending'
 
+_CLOUD_PROVIDERS = frozenset({'runpod'})
+_GPU_26Q_CASES = frozenset({'qsim_qasm3_26q_gpu_probability'})
+_GPU_28Q_CASES = frozenset({'qsim_qasm3_28q_gpu_probability', 'qsim_qasm3_28q_gpu_sample'})
+_GPU_30Q_CASES = frozenset({'qsim_qasm3_30q_gpu_probability'})
+
 _GPU_CASE_SPECS = {
     'qsim_qasm3_26q_gpu_probability': {
         'tier_id': 'qsim-gpu-26q-v1',
         'cpus': 2,
         'memory': 16,
         'storage': 30,
+        'allow_cloud': False,
+    },
+    'qsim_qasm3_28q_gpu_probability': {
+        'tier_id': 'qsim-gpu-28q-v1',
+        'cpus': 2,
+        'memory': 16,
+        'storage': 30,
+        'allow_cloud': False,
+    },
+    'qsim_qasm3_28q_gpu_sample': {
+        'tier_id': 'qsim-gpu-28q-v1',
+        'cpus': 2,
+        'memory': 16,
+        'storage': 30,
+        'allow_cloud': False,
+    },
+    'qsim_qasm3_30q_gpu_probability': {
+        'tier_id': 'qsim-gpu-30q-v1',
+        'cpus': 2,
+        'memory': 16,
+        'storage': 30,
+        'allow_cloud': True,
     },
 }
 
@@ -28,8 +55,7 @@ class ObserverRefreshPending(Exception):
 # Fixed MIT-licensed upstream fixture, identical to the numerical proof fixture.
 SFQ_NETLIST = '* Source: https://github.com/JoeyDelp/JoSIM/blob/02a34ee5e7a3a6952b21ccc726fbf7a6d5e2b224/test/ex_jtl_basic.cir\n* MIT License\n* \n* Copyright (c) 2020 Johannes Delport\n* \n* Permission is hereby granted, free of charge, to any person obtaining a copy\n* of this software and associated documentation files (the "Software"), to deal\n* in the Software without restriction, including without limitation the rights\n* to use, copy, modify, merge, publish, distribute, sublicense, and/or sell\n* copies of the Software, and to permit persons to whom the Software is\n* furnished to do so, subject to the following conditions:\n* \n* The above copyright notice and this permission notice shall be included in all\n* copies or substantial portions of the Software.\n* \n* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\n* IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\n* FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\n* AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\n* LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\n* OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\n* SOFTWARE.\n* Fixed single-pulse JTL fixture adapted from JoSIM v2.7 ex_jtl_basic (MIT).\nB01        3          7          jmitll     area=2.16\nB02        6          8          jmitll     area=2.16\nIB01       0          1          pwl(0      0 5p 280u)\nL01        4          3          2p        \nL02        3          2          2.425p    \nL03        2          6          2.425p    \nL04        6          5          2.031p    \nLP01       0          7          0.086p    \nLP02       0          8          0.096p    \nLPR01      2          1          0.278p    \nLRB01      7          9          0.086p    \nLRB02      8          10         0.086p    \nRB01       9          3          5.23      \nRB02       10         6          5.23      \nROUT       5          0          2         \nVIN        4          0          pwl(0 0 100p 0 102.5p 827.13u 105p 0)\n.model jmitll jj(rtype=1, vg=2.8mV, cap=0.07pF, r0=160, rN=16, icrit=0.1mA)\n.tran 0.25p 250p\n.print DEVV B01\n.print PHASE B01\n.print DEVV B02\n.print PHASE B02\n.print DEVI ROUT\n.end\n'
 
-def _qasm3_gpu_26q_case():
-    width, depth = 26, 60
+def _qasm3_random_prob_case(width, depth=60):
     rng = random.Random(481516 + width + depth)
     program = [f'OPENQASM 3.0; include "stdgates.inc"; qubit[{width}] q;']
     for layer in range(depth):
@@ -55,7 +81,49 @@ def _qasm3_gpu_26q_case():
     }
 
 
-def release_cases(exported=None, *, include_gpu=True, include_28q=False, include_30q=False):
+def _qasm3_gpu_26q_case():
+    return _qasm3_random_prob_case(26, 60)
+
+
+def _qasm3_gpu_28q_prob_case():
+    return _qasm3_random_prob_case(28, 60)
+
+
+def _qasm3_gpu_28q_sample_case():
+    parts = ['OPENQASM 3.0; include "stdgates.inc"; qubit[28] q; bit[28] c; h q[0];']
+    for qubit in range(27):
+        parts.append(f'cx q[{qubit}],q[{qubit + 1}];')
+    parts.append('c = measure q;')
+    return {
+        'engine': 'qsim',
+        'input_format': 'qasm3',
+        'operation': 'sample',
+        'circuit': ' '.join(parts),
+        'shots': 4096,
+        'seed': 3317,
+    }
+
+
+def _qasm3_gpu_30q_prob_case():
+    width = 30
+    rng = random.Random(481516 + width)
+    indices = [0, (1 << width) - 1, (1 << (width - 1)) | (1 << (width - 4))]
+    while len(indices) < 64:
+        value = rng.randrange(1 << width)
+        if value not in indices:
+            indices.append(value)
+    bitstrings = [format(index, f'0{width}b') for index in indices]
+    return {
+        'engine': 'qsim',
+        'input_format': 'qasm3',
+        'operation': 'basis_probabilities',
+        'circuit': 'OPENQASM 3.0; include "stdgates.inc"; qubit[30] q; x q[0]; x q[3];',
+        'bit_order': 'big',
+        'bitstrings': bitstrings,
+    }
+
+
+def release_cases(exported=None, *, include_gpu=True, include_28q=True, include_30q=False):
     result = {'clifft_stim': {'engine': 'clifft', 'input_format': 'stim',
                              'operation': 'sample', 'circuit': 'X 0\nM 0', 'shots': 16, 'seed': 42}}
     for engine, formats, operations in (
@@ -107,27 +175,35 @@ def release_cases(exported=None, *, include_gpu=True, include_28q=False, include
                          'operation':'transient','netlist':SFQ_NETLIST}
     if include_gpu:
         result['qsim_qasm3_26q_gpu_probability'] = _qasm3_gpu_26q_case()
+        if include_28q:
+            result['qsim_qasm3_28q_gpu_probability'] = _qasm3_gpu_28q_prob_case()
+            result['qsim_qasm3_28q_gpu_sample'] = _qasm3_gpu_28q_sample_case()
+        if include_30q:
+            result['qsim_qasm3_30q_gpu_probability'] = _qasm3_gpu_30q_prob_case()
     return result
 
 
 
 def probe(sha, owner, job_ids, native=False, sky=None, worker_image=None,
-          *, cuda_worker_image=None, cuda_native_sha=None):
+          *, cuda_worker_image=None, cuda_native_sha=None,
+          include_28q=False, include_30q=False):
     from . import release_control, settings, store
     if not re.fullmatch(r'[0-9a-f]{40}', sha) or not owner:
         raise ValueError('Release and owner required')
+    if include_30q and not include_28q:
+        raise ValueError('28q GPU tier required when 30q is enabled')
     if (cuda_worker_image is None) != (cuda_native_sha is None):
         raise ValueError('CUDA worker image and native SHA must be provided together')
     versioned = type(job_ids) is dict
     has_gpu_selection = versioned and bool(set(job_ids) & set(_GPU_CASE_SPECS))
-    include_gpu = cuda_worker_image is not None or has_gpu_selection
+    include_gpu = cuda_worker_image is not None or has_gpu_selection or include_28q or include_30q
     if include_gpu:
         if (not isinstance(cuda_worker_image, str)
                 or not re.fullmatch(r'[^\s@]+@sha256:[0-9a-f]{64}', cuda_worker_image)
                 or not isinstance(cuda_native_sha, str)
                 or not re.fullmatch(r'[0-9a-f]{64}', cuda_native_sha)):
             raise ValueError('Invalid CUDA worker image or native SHA')
-    inventory = release_cases(include_gpu=include_gpu)
+    inventory = release_cases(include_gpu=include_gpu, include_28q=include_28q, include_30q=include_30q)
     if versioned:
         if (not set(job_ids) <= set(inventory) or len(set(job_ids.values())) != len(job_ids)
                 or not isinstance(worker_image,str)
@@ -173,6 +249,7 @@ def probe(sha, owner, job_ids, native=False, sky=None, worker_image=None,
     result = {'heartbeat':heartbeat,'observer_at':observation['observed_at'],
               'cleaned':all(j['cleaned'] and j['status']=='SUCCEEDED' for j in jobs.values())}
     records = {}
+    contexts = {}
     if versioned:
         import hashlib
         import numpy as np
@@ -190,7 +267,7 @@ def probe(sha, owner, job_ids, native=False, sky=None, worker_image=None,
             validate_physics_callback(raw,json.loads(parent['summary']),json.loads(parent['request']),json.loads(parent['profile_json']))
             with np.load(io.BytesIO(raw),allow_pickle=False) as arrays:
                 handoff=json.loads(str(arrays['metadata_json']))['lindblad_request']
-            inventory=release_cases(handoff, include_gpu=include_gpu)
+            inventory=release_cases(handoff, include_gpu=include_gpu, include_28q=include_28q, include_30q=include_30q)
         for name,job in jobs.items():
             expected=inventory[name]
             physics=expected['engine'] in ('lindblad','scqubits','josim')
@@ -238,6 +315,9 @@ def probe(sha, owner, job_ids, native=False, sky=None, worker_image=None,
                 'worker_image':expected_image,'profile_id':context['worker_profile']['id'] if context else 'circuit',
                 'context_sha256':hashlib.sha256(job['profile_json'].encode()).hexdigest() if context else None,
                 'cleaned':bool(job['cleaned']),'result_sha256':None}
+            if gpu_spec is not None and context is not None:
+                ctx_infra = context['worker_profile']['resources']['infra']
+                record['infra_kind'] = 'k8s' if ctx_infra.startswith('k8s') else 'cloud'
             if job['status']=='SUCCEEDED':
                 path=settings.DATA/job['id']/'result.npz'
                 if path.stat().st_size>9*1024**2:raise ValueError('Smoke result too large')
@@ -253,6 +333,7 @@ def probe(sha, owner, job_ids, native=False, sky=None, worker_image=None,
                         raise ValueError('GPU telemetry native module mismatch')
                     record['gpu_telemetry']=telemetry
                 record['result_sha256']=hashlib.sha256(raw).hexdigest()
+            contexts[name]=context
             records[name]=record
         result['jobs']=records
         if include_gpu:
@@ -286,23 +367,67 @@ def probe(sha, owner, job_ids, native=False, sky=None, worker_image=None,
                 identity = (scope, identifier)
                 allocation = managed_evidence.read_allocation(job)
                 terminal, retired = job['managed_observed_at'], job['retired_at']
+                ctx = contexts.get(name)
+                ctx_infra = ctx['worker_profile']['resources']['infra'] if ctx and gpu_spec is not None else ''
+                allow_cloud = bool(
+                    gpu_spec is not None
+                    and gpu_spec.get('allow_cloud')
+                    and ctx is not None
+                    and ctx['tier_id'] == 'qsim-gpu-30q-v1'
+                    and not ctx_infra.startswith('k8s')
+                )
+                is_cloud = isinstance(allocation, dict) and allocation.get('allocation_kind') == 'cloud_managed'
+                if is_cloud:
+                    expected_provider = ctx_infra.split('/', 1)[0]
+                    alloc_ok = (
+                        allow_cloud
+                        and expected_provider in _CLOUD_PROVIDERS
+                        and allocation.get('provider') == expected_provider
+                        and isinstance(allocation.get('cluster'), str)
+                        and type(identifier) is int and identifier > 0
+                        and managed_evidence.cluster_matches(
+                            allocation['cluster'], managed_evidence.cluster_name(job['managed_name'], identifier))
+                        and allocation.get('worker_image') == expected_image
+                        and type(allocation.get('gpus')) in (int, float) and allocation['gpus'] == 1
+                        and type(allocation.get('observed_at')) in (int, float)
+                        and 0 < allocation['observed_at'] < float('inf')
+                        and type(allocation.get('retired_at')) in (int, float)
+                        and allocation['retired_at'] == retired
+                    )
+                    timing_ok = (
+                        all(type(value) in (int, float) and 0 < value < float('inf')
+                            for value in (job['intent_at'], terminal, retired))
+                        and job['intent_at'] <= allocation['observed_at'] <= retired <= now
+                        and job['intent_at'] <= terminal < retired
+                    )
+                else:
+                    alloc_ok = (
+                        not allow_cloud
+                        and managed_evidence.verified_allocation(
+                            allocation, job['managed_name'], identifier, expected_image,
+                            gpus=expected_gpus, cpus=expected_cpus, memory=expected_memory,
+                            storage=expected_storage,
+                        )
+                    )
+                    timing_ok = (
+                        isinstance(allocation, dict)
+                        and all(type(value) in (int, float) and 0 < value < float('inf')
+                                for value in (job['intent_at'], terminal, retired))
+                        and job['intent_at'] <= allocation['observed_at'] < retired <= now
+                        and job['intent_at'] <= terminal < retired
+                    )
                 if (not isinstance(scope, str) or not re.fullmatch(r'[0-9a-f]{64}', scope)
                         or identity in seen or job['managed_status'] != 'SUCCEEDED'
                         or job['managed_name'] != managed_job_name(scope, job['id'], owner)
                         or job['managed_image'] != expected_image or job['ambiguous'] != 0
-                        or not managed_evidence.verified_allocation(
-                            allocation, job['managed_name'], identifier, expected_image,
-                            gpus=expected_gpus, cpus=expected_cpus, memory=expected_memory,
-                            storage=expected_storage)
-                        or not all(type(value) in (int, float) for value in (job['intent_at'], terminal, retired))
-                        or not job['intent_at'] <= allocation['observed_at'] < retired <= now
-                        or not job['intent_at'] <= terminal < retired):
+                        or not alloc_ok or not timing_ok):
                     raise ValueError('Managed smoke identity, image or retirement unverified')
                 seen.add(identity)
                 records[name].update(
                     execution_mode='managed', managed_name=job['managed_name'], managed_id=identifier,
-                    managed_scope=scope, native_status='SUCCEEDED', terminal_at=terminal,
-                    retired_at=retired, allocation={**allocation, 'backend': expected_backend},
+                    managed_scope=scope, native_status='SUCCEEDED', intent_at=job['intent_at'],
+                    terminal_at=terminal, retired_at=retired,
+                    allocation={**allocation, 'backend': expected_backend},
                     native_times=json.loads(job['managed_timing_json'] or '{}'),
                 )
             if not include_gpu:
@@ -361,6 +486,8 @@ def main():
     parser.add_argument('--worker-image')
     parser.add_argument('--cuda-worker-image')
     parser.add_argument('--cuda-native-sha')
+    parser.add_argument('--include-28q', action='store_true')
+    parser.add_argument('--include-30q', action='store_true')
     args = parser.parse_args()
     try:
         with contextlib.redirect_stdout(io.StringIO()):
@@ -369,6 +496,8 @@ def main():
                 worker_image=args.worker_image,
                 cuda_worker_image=args.cuda_worker_image,
                 cuda_native_sha=args.cuda_native_sha,
+                include_28q=args.include_28q,
+                include_30q=args.include_30q,
             )
         print(json.dumps(result))
     except ObserverRefreshPending:

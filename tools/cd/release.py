@@ -334,6 +334,8 @@ class Deployer:
             if role == 'api':
                 result[role]['physics_enabled'] = env.get('QSIM_PHYSICS_ENABLED')
                 result[role]['gpu_routing_enabled'] = env.get('QSIM_GPU_ROUTING_ENABLED')
+                result[role]['gpu_28q_enabled'] = env.get('QSIM_GPU_28Q_ENABLED')
+                result[role]['gpu_30q_enabled'] = env.get('QSIM_GPU_30Q_ENABLED')
             if role in ('api', 'controller'):
                 result[role]['worker_image'] = env.get('QSIM_WORKER_IMAGE')
                 result[role]['cuda_worker_image'] = env.get('QSIM_CUDA_WORKER_IMAGE')
@@ -347,7 +349,9 @@ class Deployer:
                 result[role]['managed_instance'] = env.get('QSIM_MANAGED_INSTANCE')
         return result
 
-    def apply(self, role, images, sha, *, cuda_native_sha=None):
+    def apply(self, role, images, sha, *, cuda_native_sha=None, enable_28q=True, enable_30q=False):
+        if enable_30q and not enable_28q:
+            raise ValueError('28q GPU tier must be enabled before 30q')
         mapping = self.config['roles'][role]
         container = {'name': mapping['container'], 'image': images[ROLES[role]]}
         has_cuda = CUDA_TARGET in images
@@ -367,6 +371,8 @@ class Deployer:
                     {'name': 'QSIM_CUDA_WORKER_IMAGE', 'value': images[CUDA_TARGET], 'valueFrom': None},
                     {'name': 'QSIM_CUDA_NATIVE_SHA256', 'value': cuda_native_sha, 'valueFrom': None},
                     {'name': 'QSIM_GPU_ROUTING_ENABLED', 'value': '1', 'valueFrom': None},
+                    {'name': 'QSIM_GPU_28Q_ENABLED', 'value': '1' if enable_28q else '0', 'valueFrom': None},
+                    {'name': 'QSIM_GPU_30Q_ENABLED', 'value': '1' if enable_30q else '0', 'valueFrom': None},
                 ]
         if role == 'controller':
             container['env'] = [{'name': 'QSIM_WORKER_IMAGE', 'value': images['worker'], 'valueFrom': None}]
@@ -429,7 +435,10 @@ class Deployer:
         result['preflight'] = preflight
         return result
 
-    def deploy(self, root, sha, run_id, *, cuda_preflight=None, managed_dispatch=False):
+    def deploy(self, root, sha, run_id, *, cuda_preflight=None, managed_dispatch=False,
+               include_28q=True, include_30q=False):
+        if include_30q and not include_28q:
+            raise ValueError('28q GPU tier must be enabled before 30q')
         if not re.fullmatch('[0-9a-f]{40}', sha) or not str(run_id).isdigit():
             raise ValueError('Invalid release identity')
         ci_run = github('actions/runs/' + str(run_id))
@@ -451,6 +460,8 @@ class Deployer:
                     verify_acceptance(
                         previous['acceptance'],
                         sha,
+                        include_28q=include_28q,
+                        include_30q=include_30q,
                         worker_image=previous_images.get('worker'),
                         cuda_worker_image=previous_images.get(CUDA_TARGET),
                         cuda_native_sha=cuda_native_sha,
@@ -492,7 +503,12 @@ class Deployer:
                 write_record(receipt_path, receipt)
                 self.control('hold', sha)
                 self.wait_drain(sha)
-                evidence_env = {**os.environ, 'WQS_RELEASE_SHA': sha}
+                evidence_env = {
+                    **os.environ,
+                    'WQS_RELEASE_SHA': sha,
+                    'WQS_INCLUDE_28Q': '1' if include_28q else '0',
+                    'WQS_INCLUDE_30Q': '1' if include_30q else '0',
+                }
                 backup_set_id = uuid.uuid4().hex
                 receipt['backup_requested_id'] = backup_set_id
                 write_record(receipt_path, receipt)
@@ -507,7 +523,15 @@ class Deployer:
                 receipt['status'] = 'deploying'
                 write_record(receipt_path, receipt)
                 for role in ('controller', 'observer', 'admin', 'api'):
-                    self.apply(role, receipt['images'], sha, cuda_native_sha=cuda_native_sha)
+                    if role == 'api':
+                        self.apply(
+                            role, receipt['images'], sha,
+                            cuda_native_sha=cuda_native_sha,
+                            enable_28q=include_28q,
+                            enable_30q=include_30q,
+                        )
+                    else:
+                        self.apply(role, receipt['images'], sha, cuda_native_sha=cuda_native_sha)
                 if self.dispatch_mode == 'managed':
                     receipt['managed_scope'] = self.verify_dispatch()
                     write_record(receipt_path, receipt)
@@ -527,6 +551,8 @@ class Deployer:
                 verify_acceptance(
                     verification,
                     sha,
+                    include_28q=include_28q,
+                    include_30q=include_30q,
                     worker_image=receipt['images']['worker'],
                     cuda_worker_image=receipt['images'][CUDA_TARGET],
                     cuda_native_sha=cuda_native_sha,
@@ -571,27 +597,41 @@ def validate_cuda_preflight(value):
     return {'observed_at': int(match[1]), 'catalog_sha256': match[2], 'policy_revision': match[3]}
 
 
+_CLOUD_PROVIDERS = frozenset({'runpod'})
+
+
 def verify_managed_receipt(record, image, identifier, owner, *, gpus=0, memory=4, storage=0, allow_cloud=False):
     scope, name = record.get('managed_scope'), record.get('managed_name')
     job_id = record.get('managed_id')
     allocation = record.get('allocation', {})
+    intent = record.get('intent_at')
     terminal, retired = record.get('terminal_at'), record.get('retired_at')
+    now = time.time()
     if (not isinstance(scope, str) or not re.fullmatch(r'[0-9a-f]{64}', scope)
             or type(job_id) is not int or job_id < 1 or type(allocation) is not dict
             or not all(type(value) in (int, float) and 0 < value < float('inf')
                        for value in (terminal, retired, allocation.get('observed_at')))
-            or not terminal < retired <= time.time() or not allocation['observed_at'] < retired
+            or not terminal < retired <= now
             or allocation.get('worker_image') != image
             or type(allocation.get('gpus')) not in (int, float) or allocation['gpus'] != gpus):
         raise ValueError('Managed job allocation or retirement mismatch')
+    if intent is not None:
+        if (type(intent) not in (int, float) or not 0 < intent < float('inf')
+                or not intent <= terminal or not intent <= allocation['observed_at']):
+            raise ValueError('Managed job allocation or retirement mismatch')
     is_cloud = allocation.get('allocation_kind') == 'cloud_managed'
     if is_cloud:
+        alloc_retired = allocation.get('retired_at')
         if (not allow_cloud
-                or not isinstance(allocation.get('provider'), str) or not allocation['provider']
-                or not isinstance(allocation.get('cluster'), str) or not allocation['cluster']):
+                or gpus != 1
+                or allocation.get('provider') not in _CLOUD_PROVIDERS
+                or not isinstance(allocation.get('cluster'), str) or not allocation['cluster']
+                or not allocation['observed_at'] <= retired
+                or type(alloc_retired) not in (int, float) or alloc_retired != retired):
             raise ValueError('Managed cloud job allocation mismatch')
     else:
-        if (allocation.get('runtime_digest') != image.rsplit('@', 1)[-1]
+        if (not allocation['observed_at'] < retired
+                or allocation.get('runtime_digest') != image.rsplit('@', 1)[-1]
                 or any(not isinstance(allocation.get(key), str) or not allocation[key]
                        for key in ('pod_uid', 'hostname', 'cluster'))
                 or any(type(allocation.get(key)) not in (int, float) or not minimum <= allocation[key] < float('inf')
@@ -654,6 +694,15 @@ PHYSICS_CASES = {
     'scqubits_export_lindblad':('lindblad','spectrum'), 'josim_sfq':('josim','transient')}
 SMOKE_CASES = CIRCUIT_CASES | set(PHYSICS_CASES)
 GPU_CASES = frozenset({'qsim_qasm3_26q_gpu_probability'})
+GPU_28Q_CASES = frozenset({'qsim_qasm3_28q_gpu_probability', 'qsim_qasm3_28q_gpu_sample'})
+GPU_30Q_CASES = frozenset({'qsim_qasm3_30q_gpu_probability'})
+ALL_GPU_CASES = GPU_CASES | GPU_28Q_CASES | GPU_30Q_CASES
+_GPU_CASE_META = {
+    'qsim_qasm3_26q_gpu_probability': ('qsim', 'basis_probabilities', 'qsim-gpu-26q-v1', False),
+    'qsim_qasm3_28q_gpu_probability': ('qsim', 'basis_probabilities', 'qsim-gpu-28q-v1', False),
+    'qsim_qasm3_28q_gpu_sample': ('qsim', 'sample', 'qsim-gpu-28q-v1', False),
+    'qsim_qasm3_30q_gpu_probability': ('qsim', 'basis_probabilities', 'qsim-gpu-30q-v1', True),
+}
 
 _GPU_TELEMETRY_KEYS = frozenset({
     'tier_id', 'native_module', 'native_sha256', 'accelerator_model', 'compute_capability',
@@ -705,6 +754,8 @@ def verify_acceptance(
     *,
     require_physics=True,
     require_gpu=True,
+    include_28q=True,
+    include_30q=False,
     worker_image=None,
     cuda_worker_image=None,
     cuda_native_sha=None,
@@ -740,12 +791,34 @@ def verify_acceptance(
             raise ValueError('Complete versioned CPU physics acceptance required')
         cuda_image = None
         native_sha = None
+        expected_gpu = frozenset()
     else:
         cuda_image = evidence.get('cuda_worker_image')
         native_sha = evidence.get('cuda_native_sha')
-        expected_cases = SMOKE_CASES | GPU_CASES
+        if require_gpu:
+            if include_30q and not include_28q:
+                raise ValueError('28q acceptance required when 30q is enabled')
+            eff_28q = bool(include_28q)
+            eff_30q = bool(include_30q)
+        else:
+            # Historical schema-4 readback (e.g. publish_version) accepts any valid tier subset.
+            cells = evidence.get('gpu_cells')
+            if cells == sorted(GPU_CASES):
+                eff_28q, eff_30q = False, False
+            elif cells == sorted(GPU_CASES | GPU_28Q_CASES):
+                eff_28q, eff_30q = True, False
+            elif cells == sorted(GPU_CASES | GPU_28Q_CASES | GPU_30Q_CASES):
+                eff_28q, eff_30q = True, True
+            else:
+                raise ValueError('Complete schema 4 CPU physics and GPU acceptance required')
+        expected_gpu = set(GPU_CASES)
+        if eff_28q:
+            expected_gpu |= GPU_28Q_CASES
+        if eff_30q:
+            expected_gpu |= GPU_30Q_CASES
+        expected_cases = SMOKE_CASES | expected_gpu
         if (evidence.get('matrix') != 'cpu-physics-gpu-v1'
-                or evidence.get('gpu_cells') != sorted(GPU_CASES)
+                or evidence.get('gpu_cells') != sorted(expected_gpu)
                 or evidence.get('public_redaction_verified') is not True
                 or set(evidence['cases']) != expected_cases
                 or type(evidence.get('jobs')) is not dict
@@ -757,23 +830,38 @@ def verify_acceptance(
                 or not re.fullmatch(r'[0-9a-f]{64}', native_sha)
                 or (cuda_native_sha is not None and native_sha != cuda_native_sha)):
             raise ValueError('Complete schema 4 CPU physics and GPU acceptance required')
+        cap_max = evidence.get('capabilities_max_qubits')
+        receipt_30q_infra_kind = evidence.get('gpu_30q_infra_kind')
+        if eff_28q and not eff_30q:
+            if (evidence.get('disabled_30q_verified') is not True
+                    or type(cap_max) is not int or cap_max != 28):
+                raise ValueError('Increment 2 acceptance requires disabled 30q and max_qubits == 28')
+        elif eff_30q:
+            if (type(cap_max) is not int or cap_max != 30
+                    or evidence.get('disabled_30q_verified') not in (False, None)):
+                raise ValueError('30q acceptance requires max_qubits == 30')
+            if receipt_30q_infra_kind is not None and receipt_30q_infra_kind not in ('k8s', 'cloud'):
+                raise ValueError('Invalid 30q GPU infra kind')
+        elif cap_max is not None and (type(cap_max) is not int or cap_max != 26):
+            raise ValueError('Increment 1 acceptance capabilities_max_qubits mismatch')
     ids = set()
     native_ids = set()
     owners = set()
     managed_ids = set()
     managed_pods = set()
+    managed_clusters = set()
     for name, record in evidence['jobs'].items():
-        gpu_case = name in GPU_CASES
+        gpu_case = name in expected_gpu
         physics = name in PHYSICS_CASES
         if gpu_case:
-            engine, operation = 'qsim', 'basis_probabilities'
+            engine, operation, expected_profile_id, allow_cloud = _GPU_CASE_META[name]
             expected_image = cuda_image
-            expected_profile_id = 'qsim-gpu-26q-v1'
         else:
             engine, operation = PHYSICS_CASES.get(
                 name, (name.split('_')[0], 'basis_probabilities' if name.endswith('probability') else 'sample'))
             expected_image = image
             expected_profile_id = 'physics-cpu-v1' if physics else 'circuit'
+            allow_cloud = False
         if type(record) is not dict:
             raise ValueError('Invalid acceptance member')
         identifier = record.get('id')
@@ -804,15 +892,37 @@ def verify_acceptance(
         if gpu_case:
             if record.get('execution_mode') != 'managed':
                 raise ValueError('GPU acceptance requires Managed Jobs evidence')
+            job_infra_kind = record.get('infra_kind')
+            if allow_cloud:
+                if job_infra_kind not in ('k8s', 'cloud'):
+                    raise ValueError('30q GPU acceptance requires explicit infra_kind')
+                if receipt_30q_infra_kind is not None and job_infra_kind != receipt_30q_infra_kind:
+                    raise ValueError('30q GPU infra_kind mismatch')
+                effective_allow_cloud = job_infra_kind == 'cloud'
+                if effective_allow_cloud and allocation.get('allocation_kind') != 'cloud_managed':
+                    raise ValueError('Cloud-backed 30q GPU acceptance requires cloud_managed allocation')
+            else:
+                if job_infra_kind is not None and job_infra_kind != 'k8s':
+                    raise ValueError('Non-30q GPU acceptance requires k8s infra_kind')
+                effective_allow_cloud = False
             managed = verify_managed_receipt(
-                record, cuda_image, identifier, record['owner'], gpus=1, memory=16, storage=30)
+                record, cuda_image, identifier, record['owner'],
+                gpus=1, memory=16, storage=30, allow_cloud=effective_allow_cloud,
+            )
             if managed_scope is not None and managed[0] != managed_scope:
                 raise ValueError('Managed acceptance authority mismatch')
-            if managed in managed_ids or allocation['pod_uid'] in managed_pods:
+            if managed in managed_ids:
                 raise ValueError('Managed acceptance member is duplicated or unversioned')
+            if allocation.get('allocation_kind') == 'cloud_managed':
+                if allocation['cluster'] in managed_clusters:
+                    raise ValueError('Managed acceptance member is duplicated or unversioned')
+                managed_clusters.add(allocation['cluster'])
+            else:
+                if allocation['pod_uid'] in managed_pods:
+                    raise ValueError('Managed acceptance member is duplicated or unversioned')
+                managed_pods.add(allocation['pod_uid'])
             _verify_gpu_telemetry_record(record.get('gpu_telemetry'), expected_profile_id, native_sha)
             managed_ids.add(managed)
-            managed_pods.add(allocation['pod_uid'])
         elif record.get('execution_mode') == 'managed':
             if record.get('gpu_telemetry') is not None:
                 raise ValueError('Unexpected GPU telemetry on CPU acceptance member')
@@ -891,6 +1001,7 @@ def main():
     parser.add_argument('--run-id')
     parser.add_argument('--config', type=Path)
     parser.add_argument('--artifacts', type=Path, default=Path('release'))
+    parser.add_argument('--include-30q', action='store_true')
     args = parser.parse_args()
     try:
         if args.action == 'gate':
@@ -909,6 +1020,7 @@ def main():
             receipt = Deployer(config).deploy(
                 args.artifacts, args.sha, args.run_id, cuda_preflight=cuda_preflight,
                 managed_dispatch=os.environ.get('WQS_MANAGED_DISPATCH') == 'true',
+                include_30q=args.include_30q,
             )
             # Public receipt intentionally excludes private image names and inventory.
             public = {k: receipt[k] for k in ('schema', 'sha', 'ci_run', 'status')}
@@ -919,6 +1031,10 @@ def main():
                     public['dispatch_backout_verified'] = True
             if receipt['acceptance'].get('schema') == 4:
                 public['gpu_cases_verified'] = len(receipt['acceptance'].get('gpu_cells', []))
+                if 'capabilities_max_qubits' in receipt['acceptance']:
+                    public['capabilities_max_qubits'] = receipt['acceptance']['capabilities_max_qubits']
+                if receipt['acceptance'].get('disabled_30q_verified') is True:
+                    public['disabled_30q_verified'] = True
             if 'cuda_canary' in receipt:
                 public['held_cuda_verified'] = True
             Path('release-receipt.json').write_text(json.dumps(public) + '\n')

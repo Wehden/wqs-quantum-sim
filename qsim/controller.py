@@ -333,6 +333,45 @@ def _owned_native_row(cli, row, by_name, by_id):
     return native
 
 
+def _valid_nonneg_number(value):
+    return type(value) in (int, float) and math.isfinite(value) and value >= 0
+
+
+def _settle_gpu_spend(db, job_id, managed_id, job_duration, submitted_at, end_at, now):
+    """Settle an unsettled gpu_spend_ledger row using its immutable admission-time rates."""
+    ledger = db.execute(
+        "SELECT reserved_cents, hourly_rate_cents, min_billable_seconds "
+        "FROM gpu_spend_ledger WHERE job_id=? AND settled_cents IS NULL",
+        (job_id,),
+    ).fetchone()
+    if ledger is None:
+        return None
+    if managed_id is None:
+        settled_cents = 0
+    else:
+        durations = []
+        if _valid_nonneg_number(job_duration):
+            durations.append(float(job_duration))
+        if (
+            _valid_nonneg_number(submitted_at)
+            and _valid_nonneg_number(end_at)
+            and float(end_at) >= float(submitted_at)
+        ):
+            durations.append(float(end_at) - float(submitted_at))
+        if not durations:
+            settled_cents = int(ledger["reserved_cents"])
+        else:
+            billable_s = max(max(durations), float(ledger["min_billable_seconds"]))
+            raw_cents = math.ceil((billable_s * int(ledger["hourly_rate_cents"])) / 3600.0)
+            settled_cents = max(1, raw_cents)
+    db.execute(
+        "UPDATE gpu_spend_ledger SET settled_cents=?, settled_at=? "
+        "WHERE job_id=? AND settled_cents IS NULL",
+        (settled_cents, now, job_id),
+    )
+    return settled_cents
+
+
 def _record_managed_observation(row, native):
     """Reconcile native terminal status atomically with the callback result."""
     managed_id, state = native['job_id'], native['status']
@@ -340,6 +379,7 @@ def _record_managed_observation(row, native):
               if type(value := native.get(key)) in (int, float) and 0 <= value < math.inf}
     now = time.time()
     with store.connect() as db:
+        db.execute('BEGIN IMMEDIATE')
         changed = db.execute(
             "UPDATE job_dispatch SET managed_id=?, managed_status=?, managed_observed_at=?, intent=NULL, "
             "managed_timing_json=? WHERE job_id=? AND managed_scope=? AND (managed_id IS NULL OR managed_id=?)",
@@ -355,6 +395,15 @@ def _record_managed_observation(row, native):
             db.execute("UPDATE jobs SET status=?, error=?, updated=? WHERE id=? "
                        "AND status NOT IN ('SUCCEEDED','FAILED','CANCELLED')",
                        (outcome, error, now, row['id']))
+            _settle_gpu_spend(
+                db,
+                row['id'],
+                managed_id,
+                timing.get('job_duration'),
+                timing.get('submitted_at'),
+                timing.get('end_at'),
+                now,
+            )
         elif state == 'RUNNING':
             db.execute("UPDATE jobs SET status='RUNNING', updated=? WHERE id=? AND status='LAUNCHING'",
                        (now, row['id']))
@@ -518,6 +567,10 @@ def reconcile_native_job(sky, row, launched):
 
 
 def cleanup_job(sky, row):
+    if row['managed_id'] is None and row['launch_id'] is None and row['status'] in settings.TERMINAL:
+        with store.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            _settle_gpu_spend(db, row['id'], None, None, None, None, time.time())
     acknowledged = row['profile_json'] is not None and row['native_job_id'] is not None
     if row['launch_id'] and not acknowledged and request_state(sky, row['launch_id']) not in ('SUCCEEDED', 'FAILED', 'CANCELLED'):
         if row['status'] == 'SUCCEEDED':
@@ -563,12 +616,15 @@ def cleanup_job(sky, row):
         save_dispatch(row['id'], down_id=None, retry_after=time.time()+30)
         return
     with store.connect() as db:
+        db.execute('BEGIN IMMEDIATE')
         db.execute('DELETE FROM worker_pool WHERE cluster=?', (row['cluster'],))
         current = db.execute('SELECT status FROM jobs WHERE id=?', (row['id'],)).fetchone()
         if row['retry_pending'] and current['status'] not in settings.TERMINAL:
             db.execute("UPDATE jobs SET status='QUEUED', started=NULL, error=NULL, updated=? WHERE id=?", (time.time(), row['id']))
             db.execute("UPDATE job_dispatch SET launch_id=NULL,down_id=NULL,cancel_id=NULL,cluster=NULL,method='launch',native_check_id=NULL,native_job_id=NULL,retry_pending=0,retry_after=? WHERE job_id=?", (time.time()+30, row['id']))
         else:
+            if row['managed_id'] is None and row['launch_id'] is None:
+                _settle_gpu_spend(db, row['id'], None, None, None, None, time.time())
             db.execute('UPDATE jobs SET cleaned=1 WHERE id=?', (row['id'],))
             for name in ('task.yaml', 'callback-token'):
                 (settings.DATA / row['id'] / name).unlink(missing_ok=True)
@@ -779,6 +835,10 @@ def tick(managed=None, *, route_managed=False):
             shutil.rmtree(settings.DATA / old['id'], ignore_errors=True)
             db.execute('DELETE FROM job_dispatch WHERE job_id=?', (old['id'],))
             db.execute('DELETE FROM jobs WHERE id=?', (old['id'],))
+        db.execute(
+            'DELETE FROM gpu_spend_ledger WHERE settled_at IS NOT NULL AND settled_at<?',
+            (time.time()-90*86400,),
+        )
         db.execute("INSERT OR IGNORE INTO job_dispatch(job_id) SELECT id FROM jobs WHERE cleaned=0")
         rows = db.execute("SELECT jobs.*,job_dispatch.* FROM jobs JOIN job_dispatch ON jobs.id=job_dispatch.job_id WHERE cleaned=0 ORDER BY (status='QUEUED'),created").fetchall()
     for worker in retiring:

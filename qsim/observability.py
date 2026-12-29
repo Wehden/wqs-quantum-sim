@@ -6,9 +6,10 @@ import os
 import re
 import time
 from threading import Thread
-from . import managed_evidence as evidence, settings, store
+from . import gpu_routing, managed_evidence as evidence, settings, store
 
 CLUSTER = re.compile(r'^qs-[0-9a-f]{20}$')
+_CLOUD_INFRA_RE = re.compile(r'^(runpod)(?:/[A-Za-z0-9_.-]+)?$')
 
 
 def number(value):
@@ -110,6 +111,105 @@ def managed_pods(namespace):
     return page.items
 
 
+def _sky_client():
+    import sky
+    return sky
+
+
+def _non_k8s_cloud_info(row):
+    """Return (provider, worker_image) for validated non-K8s 30q cloud GPU jobs, else None."""
+    raw = row.get('profile_json')
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+        if not gpu_routing.is_gpu_circuit_context(parsed):
+            return None
+        validated = gpu_routing.validate_gpu_execution_context(parsed)
+    except (ValueError, TypeError):
+        return None
+    if validated['tier_id'] != 'qsim-gpu-30q-v1':
+        return None
+    resources = validated['worker_profile']['resources']
+    match = _CLOUD_INFRA_RE.fullmatch(resources['infra'])
+    if match is None:
+        return None
+    provider = match.group(1)
+    worker_image = row.get('managed_image') or validated['worker_profile']['image']
+    return provider, worker_image
+
+
+def _reconcile_non_k8s_retirement(registrations, *, sky=None):
+    """Confirm terminal Managed Jobs status and zero active SkyPilot clusters for non-K8s 30q jobs."""
+    from .controller import MANAGED_TERMINAL
+
+    if not registrations:
+        return
+    listed_at = time.time()
+    sky_mod = _sky_client() if sky is None else sky
+    clusters = sky_mod.get(sky_mod.status(all_users=True))
+    active_names = [str(dict(item).get('name') or '') for item in clusters]
+
+    with store.connect() as db:
+        db.execute('BEGIN IMMEDIATE')
+        for row in registrations:
+            info = _non_k8s_cloud_info(row)
+            if info is None:
+                continue
+            provider, worker_image = info
+            name = row['name']
+            job_id = row['job_id']
+            managed_id = row['queue_id'] if job_id else row['managed_id']
+            terminal_at = (
+                row['managed_observed_at']
+                if row['managed_status'] in MANAGED_TERMINAL
+                else (row['terminal_at'] if job_id is None else None)
+            )
+            cluster = evidence.cluster_name(name, managed_id) if managed_id else None
+            matches = [c for c in active_names if cluster and evidence.cluster_matches(c, cluster)]
+            prior = evidence.read_allocation(row)
+            observed_at = (
+                prior['observed_at']
+                if isinstance(prior, dict) and prior.get('observed_at') is not None
+                else listed_at
+            )
+            retired_at = (
+                listed_at
+                if managed_id and terminal_at and listed_at > terminal_at and not matches
+                else None
+            )
+            record = (
+                {
+                    'allocation_kind': 'cloud_managed',
+                    'provider': provider,
+                    'cluster': cluster,
+                    'worker_image': worker_image,
+                    'gpus': 1,
+                    'observed_at': observed_at,
+                    'retired_at': retired_at,
+                }
+                if cluster is not None
+                else prior
+            )
+            ambiguous = bool(row['ambiguous']) or len(matches) > 1
+            db.execute(
+                """UPDATE managed_allocations SET namespace=?,listed_at=?,present=?,
+                   allocation_json=?,ambiguous=?,retired_at=? WHERE name=? AND retired_at IS NULL""",
+                (
+                    provider,
+                    listed_at,
+                    len(matches),
+                    json.dumps(record, allow_nan=False),
+                    ambiguous,
+                    retired_at,
+                    name,
+                ),
+            )
+            if retired_at is not None and job_id is not None:
+                (settings.DATA / job_id / 'callback-token').unlink(missing_ok=True)
+                db.execute('UPDATE jobs SET cleaned=1 WHERE id=?', (job_id,))
+
+
 def collect_managed():
     from .controller import MANAGED_TERMINAL
 
@@ -120,58 +220,64 @@ def collect_managed():
                       SELECT d.managed_name,d.job_id FROM job_dispatch d JOIN jobs j ON j.id=d.job_id
                       WHERE d.method='managed' AND d.managed_name IS NOT NULL AND j.cleaned=0""")
         registrations = [dict(row) for row in db.execute("""
-            SELECT a.*,d.managed_id AS queue_id,d.managed_status,d.managed_observed_at
+            SELECT a.*,d.managed_id AS queue_id,d.managed_status,d.managed_observed_at,
+                   d.profile_json,d.managed_image
             FROM managed_allocations a LEFT JOIN job_dispatch d ON d.job_id=a.job_id
             WHERE a.retired_at IS NULL""")]
     if not registrations:
         return
-    namespace = os.environ.get('QSIM_WORKER_NAMESPACE', 'qsim-jobs')
-    listed_at = time.time()
-    by_name, by_cluster = defaultdict(list), defaultdict(list)
-    for pod in managed_pods(namespace):
-        labels = pod.metadata.labels or {}
-        name = labels.get(evidence.LABEL)
-        cluster = labels.get('skypilot-cluster-name')
-        if name:
-            by_name[name].append(pod)
-        if cluster:
-            by_cluster[cluster].append(pod)
-            prefix, _, suffix = cluster.rpartition('-')
-            if re.fullmatch(r'[a-z0-9]{4,8}', suffix):
-                by_cluster[prefix].append(pod)
-    with store.connect() as db:
-        db.execute('BEGIN IMMEDIATE')
-        for row in registrations:
-            name = row['name']
-            if row['namespace'] not in (None, namespace):
-                continue
-            job_id = row['job_id']
-            managed_id = row['queue_id'] if job_id else row['managed_id']
-            terminal_at = (row['managed_observed_at'] if row['managed_status'] in MANAGED_TERMINAL
-                           else row['terminal_at'])
-            cluster = evidence.cluster_name(name, managed_id) if managed_id else None
-            candidates = {pod.metadata.uid: pod for pod in
-                          [*by_name[name], *by_cluster.get(cluster, ())]}
-            prior = evidence.read_allocation(row)
-            observed = None
-            if len(candidates) == 1:
-                pod = next(iter(candidates.values()))
-                labels = pod.metadata.labels or {}
-                if (labels.get(evidence.LABEL) == name and labels.get('ray-node-type') == 'head'
-                        and (cluster is None or evidence.cluster_matches(labels.get('skypilot-cluster-name', ''), cluster))):
-                    observed = evidence.allocation(pod, listed_at)
-            ambiguous = (row['ambiguous'] or len(candidates) > 1 or bool(
-                observed and prior and observed['pod_uid'] != prior['pod_uid']))
-            # Retirement requires a completed list acquired after the matched
-            # native terminal observation. Deleting pods still count as present.
-            retired_at = listed_at if managed_id and terminal_at and listed_at > terminal_at and not candidates else None
-            db.execute("""UPDATE managed_allocations SET namespace=?,listed_at=?,present=?,
-                       allocation_json=?,ambiguous=?,retired_at=? WHERE name=? AND retired_at IS NULL""",
-                       (namespace, listed_at, len(candidates), json.dumps(observed or prior, allow_nan=False),
-                        ambiguous, retired_at, name))
-            if retired_at is not None and job_id is not None:
-                (settings.DATA / job_id / 'callback-token').unlink(missing_ok=True)
-                db.execute('UPDATE jobs SET cleaned=1 WHERE id=?', (job_id,))
+    cloud_rows = [row for row in registrations if _non_k8s_cloud_info(row) is not None]
+    k8s_rows = [row for row in registrations if _non_k8s_cloud_info(row) is None]
+    if k8s_rows:
+        namespace = os.environ.get('QSIM_WORKER_NAMESPACE', 'qsim-jobs')
+        listed_at = time.time()
+        by_name, by_cluster = defaultdict(list), defaultdict(list)
+        for pod in managed_pods(namespace):
+            labels = pod.metadata.labels or {}
+            name = labels.get(evidence.LABEL)
+            cluster = labels.get('skypilot-cluster-name')
+            if name:
+                by_name[name].append(pod)
+            if cluster:
+                by_cluster[cluster].append(pod)
+                prefix, _, suffix = cluster.rpartition('-')
+                if re.fullmatch(r'[a-z0-9]{4,8}', suffix):
+                    by_cluster[prefix].append(pod)
+        with store.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            for row in k8s_rows:
+                name = row['name']
+                if row['namespace'] not in (None, namespace):
+                    continue
+                job_id = row['job_id']
+                managed_id = row['queue_id'] if job_id else row['managed_id']
+                terminal_at = (row['managed_observed_at'] if row['managed_status'] in MANAGED_TERMINAL
+                               else row['terminal_at'])
+                cluster = evidence.cluster_name(name, managed_id) if managed_id else None
+                candidates = {pod.metadata.uid: pod for pod in
+                              [*by_name[name], *by_cluster.get(cluster, ())]}
+                prior = evidence.read_allocation(row)
+                observed = None
+                if len(candidates) == 1:
+                    pod = next(iter(candidates.values()))
+                    labels = pod.metadata.labels or {}
+                    if (labels.get(evidence.LABEL) == name and labels.get('ray-node-type') == 'head'
+                            and (cluster is None or evidence.cluster_matches(labels.get('skypilot-cluster-name', ''), cluster))):
+                        observed = evidence.allocation(pod, listed_at)
+                ambiguous = (row['ambiguous'] or len(candidates) > 1 or bool(
+                    observed and prior and observed['pod_uid'] != prior['pod_uid']))
+                # Retirement requires a completed list acquired after the matched
+                # native terminal observation. Deleting pods still count as present.
+                retired_at = listed_at if managed_id and terminal_at and listed_at > terminal_at and not candidates else None
+                db.execute("""UPDATE managed_allocations SET namespace=?,listed_at=?,present=?,
+                           allocation_json=?,ambiguous=?,retired_at=? WHERE name=? AND retired_at IS NULL""",
+                           (namespace, listed_at, len(candidates), json.dumps(observed or prior, allow_nan=False),
+                            ambiguous, retired_at, name))
+                if retired_at is not None and job_id is not None:
+                    (settings.DATA / job_id / 'callback-token').unlink(missing_ok=True)
+                    db.execute('UPDATE jobs SET cleaned=1 WHERE id=?', (job_id,))
+    if cloud_rows:
+        _reconcile_non_k8s_retirement(cloud_rows)
 
 
 def observe_managed():
