@@ -13,9 +13,9 @@ CUDA_IMAGE = 'registry.example.invalid/worker-qsim-cuda@sha256:' + 'b' * 64
 NATIVE_SHA = 'd' * 64
 
 
-def sample_gpu_telemetry(native_sha=NATIVE_SHA):
+def sample_gpu_telemetry(native_sha=NATIVE_SHA, *, tier_id='qsim-gpu-26q-v1'):
     return {
-        'tier_id': 'qsim-gpu-26q-v1',
+        'tier_id': tier_id,
         'native_module': 'qsimcirq.qsim_cuda',
         'native_sha256': native_sha,
         'accelerator_model': 'NVIDIA GeForce RTX 5080',
@@ -67,14 +67,19 @@ def cpu_evidence():
     return result
 
 
-def evidence(scope='f' * 64, managed_cpu=False):
+def evidence(scope='f' * 64, managed_cpu=False, *, include_28q=True, include_30q=False, cloud_30q=False):
     from qsim.controller import managed_job_name
     from qsim.release_probe import release_cases
 
+    expected_gpu = set(release.GPU_CASES)
+    if include_28q:
+        expected_gpu |= release.GPU_28Q_CASES
+    if include_30q:
+        expected_gpu |= release.GPU_30Q_CASES
     result = {
         'schema': 4,
         'matrix': 'cpu-physics-gpu-v1',
-        'gpu_cells': sorted(release.GPU_CASES),
+        'gpu_cells': sorted(expected_gpu),
         'sha': SHA,
         'worker_image': WORKER_IMAGE,
         'cuda_worker_image': CUDA_IMAGE,
@@ -82,33 +87,58 @@ def evidence(scope='f' * 64, managed_cpu=False):
         'roles_healthy': sorted(release.ROLES),
         'controller_progress': True,
         'public_redaction_verified': True,
-        'cases': {name: True for name in (release.SMOKE_CASES | release.GPU_CASES)},
+        'cases': {name: True for name in (release.SMOKE_CASES | expected_gpu)},
         'jobs': {},
     }
-    for i, (name, body) in enumerate(release_cases(include_gpu=True).items(), 1):
+    if include_30q:
+        result['capabilities_max_qubits'] = 30
+        result['disabled_30q_verified'] = False
+        result['gpu_30q_infra_kind'] = 'cloud' if cloud_30q else 'k8s'
+    elif include_28q:
+        result['capabilities_max_qubits'] = 28
+        result['disabled_30q_verified'] = True
+    for i, (name, body) in enumerate(
+        release_cases(include_gpu=True, include_28q=include_28q, include_30q=include_30q).items(), 1
+    ):
         body = body or {'engine': 'lindblad', 'operation': 'spectrum'}
-        gpu_case = name in release.GPU_CASES
+        gpu_case = name in expected_gpu
         physics = name in release.PHYSICS_CASES
         identifier = f'{i:032x}'
         if gpu_case:
-            result['jobs'][name] = {
-                'id': identifier, 'owner': 'verifier', 'source_sha': SHA,
-                'engine': 'qsim', 'operation': 'basis_probabilities',
-                'request_sha256': 'c' * 64, 'result_sha256': 'd' * 64,
-                'worker_image': CUDA_IMAGE, 'profile_id': 'qsim-gpu-26q-v1',
-                'context_sha256': 'e' * 64, 'cleaned': True, 'mathematics_verified': True,
-                'execution_mode': 'managed', 'managed_id': i, 'managed_scope': scope,
-                'managed_name': managed_job_name(scope, identifier, 'verifier'),
-                'native_status': 'SUCCEEDED', 'terminal_at': 5, 'retired_at': 6,
-                'allocation': {
+            engine, operation, tier_id, allow_cloud = release._GPU_CASE_META[name]
+            is_cloud_case = bool(cloud_30q and allow_cloud)
+            if is_cloud_case:
+                alloc = {
+                    'allocation_kind': 'cloud_managed',
+                    'provider': 'runpod',
+                    'cluster': f'wqs-runpod-{i}',
+                    'worker_image': CUDA_IMAGE,
+                    'gpus': 1,
+                    'observed_at': 6,
+                    'retired_at': 6,
+                    'backend': 'cuda',
+                }
+            else:
+                alloc = {
                     'worker_image': CUDA_IMAGE,
                     'runtime_digest': CUDA_IMAGE.rsplit('@', 1)[1],
                     'pod_uid': f'gpu-pod-{i}', 'hostname': 'worker-gpu',
                     'cluster': f'test-owned-cluster-{i}', 'observed_at': 4,
                     'cpus': 2., 'memory_bytes': 16_000_000_000,
                     'storage_bytes': 30_000_000_000, 'gpus': 1, 'backend': 'cuda',
-                },
-                'gpu_telemetry': sample_gpu_telemetry(),
+                }
+            result['jobs'][name] = {
+                'id': identifier, 'owner': 'verifier', 'source_sha': SHA,
+                'engine': engine, 'operation': operation,
+                'request_sha256': 'c' * 64, 'result_sha256': 'd' * 64,
+                'worker_image': CUDA_IMAGE, 'profile_id': tier_id,
+                'infra_kind': 'cloud' if is_cloud_case else 'k8s',
+                'context_sha256': 'e' * 64, 'cleaned': True, 'mathematics_verified': True,
+                'execution_mode': 'managed', 'managed_id': i, 'managed_scope': scope,
+                'managed_name': managed_job_name(scope, identifier, 'verifier'),
+                'native_status': 'SUCCEEDED', 'intent_at': 3, 'terminal_at': 5, 'retired_at': 6,
+                'allocation': alloc,
+                'gpu_telemetry': sample_gpu_telemetry(tier_id=tier_id),
             }
         elif managed_cpu:
             result['jobs'][name] = {
@@ -229,7 +259,7 @@ class Fake(release.Deployer):
     def capture(self):
         return {role: {'image': 'old'} for role in release.ROLES}
 
-    def apply(self, role, images, sha, *, cuda_native_sha=None):
+    def apply(self, role, images, sha, *, cuda_native_sha=None, enable_28q=True, enable_30q=False):
         self.calls.append(role)
         if role == self.failure: raise RuntimeError('rollout failed')
 
@@ -379,7 +409,9 @@ def test_record_creates_fixed_tag_and_safe_notes_with_installed_gh_flags(tmp_pat
                      'cases': {name: True for name in release.CIRCUIT_CASES}},
          'Historical circuit-only acceptance'),
         ('schema2', cpu_evidence(), 'Circuit and CPU physics matrices passed live acceptance.'),
-        ('schema4', evidence(), 'Circuit, CPU physics, and GPU routing matrices passed live acceptance.'),
+        ('schema4-inc1', evidence(include_28q=False), 'Circuit, CPU physics, and GPU routing matrices passed live acceptance.'),
+        ('schema4-inc2', evidence(), 'Circuit, CPU physics, and GPU routing matrices passed live acceptance.'),
+        ('schema4-30q', evidence(include_30q=True, cloud_30q=True), 'Circuit, CPU physics, and GPU routing matrices passed live acceptance.'),
     ):
         receipt = {'sha': SHA, 'status': 'verified', 'acceptance': acc, 'ci_run': '123',
                    'images': {'api': 'private-inventory-must-not-leak'}}
@@ -396,7 +428,7 @@ def test_record_creates_fixed_tag_and_safe_notes_with_installed_gh_flags(tmp_pat
         release_call = next(args for args in calls if 'repos/' + release.REPOSITORY + '/releases' in args and '--method' in args)
         body_arg = next(arg for arg in release_call if arg.startswith('body='))
         assert expected_note in body_arg, schema_label
-        if schema_label == 'schema4':
+        if schema_label.startswith('schema4'):
             assert 'Historical circuit-only' not in body_arg
 
 
@@ -651,15 +683,21 @@ def test_physics_contract_inventory_has_all_operation_families():
     assert len(cpu_inventory)==21
     assert release.CIRCUIT_CASES < set(cpu_inventory)
     assert set(cpu_inventory)==release.SMOKE_CASES
+    inc1_inventory=release_cases(include_28q=False)
+    assert len(inc1_inventory)==22
+    assert set(inc1_inventory)==release.SMOKE_CASES | release.GPU_CASES
     inventory=release_cases()
-    assert len(inventory)==22
-    assert set(inventory)==release.SMOKE_CASES | release.GPU_CASES
+    assert len(inventory)==24
+    assert set(inventory)==release.SMOKE_CASES | release.GPU_CASES | release.GPU_28Q_CASES
+    full_inventory=release_cases(include_30q=True)
+    assert len(full_inventory)==25
+    assert set(full_inventory)==release.SMOKE_CASES | release.ALL_GPU_CASES
     assert inventory['scqubits_export_lindblad'] is None
     assert len({(b['operation'],b.get('solver')) for b in inventory.values()
                 if b and b['engine']=='lindblad'})==7
 
 
-@pytest.mark.parametrize('member',sorted(release.SMOKE_CASES | release.GPU_CASES))
+@pytest.mark.parametrize('member',sorted(release.SMOKE_CASES | release.GPU_CASES | release.GPU_28Q_CASES))
 def test_missing_or_false_matrix_member_cannot_promote(member):
     for section in ('cases','jobs'):
         value=evidence();value[section].pop(member)
@@ -737,8 +775,29 @@ def test_api_candidate_patch_stages_physics_without_replacing_other_configuratio
                {'name':'QSIM_WORKER_IMAGE','value':'candidate-worker-digest','valueFrom':None},
                {'name':'QSIM_CUDA_WORKER_IMAGE','value':CUDA_IMAGE,'valueFrom':None},
                {'name':'QSIM_CUDA_NATIVE_SHA256','value':NATIVE_SHA,'valueFrom':None},
-               {'name':'QSIM_GPU_ROUTING_ENABLED','value':'1','valueFrom':None}]}
+               {'name':'QSIM_GPU_ROUTING_ENABLED','value':'1','valueFrom':None},
+               {'name':'QSIM_GPU_28Q_ENABLED','value':'1','valueFrom':None},
+               {'name':'QSIM_GPU_30Q_ENABLED','value':'0','valueFrom':None}]}
     assert 'replicas' not in patch['spec'] and 'volumes' not in patch['spec']['template']['spec']
+    with pytest.raises(ValueError, match='28q'):
+        deploy.apply('api',{'api':'candidate-digest','worker':'candidate-worker-digest',
+                            release.CUDA_TARGET:CUDA_IMAGE},SHA,cuda_native_sha=NATIVE_SHA,
+                     enable_28q=False,enable_30q=True)
+    calls.clear()
+    deploy.apply('api',{'api':'candidate-digest','worker':'candidate-worker-digest',
+                        release.CUDA_TARGET:CUDA_IMAGE},SHA,cuda_native_sha=NATIVE_SHA,
+                 enable_28q=False,enable_30q=False)
+    backout_env = {e['name']: e['value'] for e in json.loads(calls[0][-1])['spec']['template']['spec']['containers'][0]['env']}
+    assert backout_env['QSIM_GPU_ROUTING_ENABLED'] == '1'
+    assert backout_env['QSIM_GPU_28Q_ENABLED'] == '0'
+    assert backout_env['QSIM_GPU_30Q_ENABLED'] == '0'
+    calls.clear()
+    deploy.apply('api',{'api':'candidate-digest','worker':'candidate-worker-digest',
+                        release.CUDA_TARGET:CUDA_IMAGE},SHA,cuda_native_sha=NATIVE_SHA,
+                 enable_28q=True,enable_30q=True)
+    optin_env = {e['name']: e['value'] for e in json.loads(calls[0][-1])['spec']['template']['spec']['containers'][0]['env']}
+    assert optin_env['QSIM_GPU_28Q_ENABLED'] == '1'
+    assert optin_env['QSIM_GPU_30Q_ENABLED'] == '1'
 
 
 @pytest.mark.parametrize('previous_image',[None,'registry.example.invalid/old@sha256:'+'c'*64])
@@ -775,16 +834,28 @@ with TestClient(app) as client:
             context=json.loads(db.execute('SELECT profile_json FROM job_dispatch WHERE job_id=?',
                 (response.json()['id'],)).fetchone()[0])
         assert context['worker_profile']['image']==expected
-    gpu_body=release_cases()['qsim_qasm3_26q_gpu_probability']
-    response=client.post('/api/jobs',json=gpu_body,
-        headers={'Authorization':'Bearer synthetic-api-key','Idempotency-Key':'gpu-26q'})
-    assert response.status_code==202,response.text
-    with store.connect() as db:
-        context=json.loads(db.execute('SELECT profile_json FROM job_dispatch WHERE job_id=?',
-            (response.json()['id'],)).fetchone()[0])
-    assert context['kind']=='qsim-gpu'
-    assert context['worker_profile']['image']==expected_cuda
-    assert context['worker_profile']['native_sha256']==expected_sha
+    caps=client.get('/api/capabilities',headers={'Authorization':'Bearer synthetic-api-key'})
+    assert caps.status_code==200 and caps.json()['engines']['qsim']['max_qubits']==28
+    for case_name,expected_tier in (
+        ('qsim_qasm3_26q_gpu_probability','qsim-gpu-26q-v1'),
+        ('qsim_qasm3_28q_gpu_probability','qsim-gpu-28q-v1'),
+        ('qsim_qasm3_28q_gpu_sample','qsim-gpu-28q-v1'),
+    ):
+        gpu_body=release_cases()[case_name]
+        response=client.post('/api/jobs',json=gpu_body,
+            headers={'Authorization':'Bearer synthetic-api-key','Idempotency-Key':case_name})
+        assert response.status_code==202,response.text
+        with store.connect() as db:
+            context=json.loads(db.execute('SELECT profile_json FROM job_dispatch WHERE job_id=?',
+                (response.json()['id'],)).fetchone()[0])
+        assert context['kind']=='qsim-gpu'
+        assert context['tier_id']==expected_tier
+        assert context['worker_profile']['image']==expected_cuda
+        assert context['worker_profile']['native_sha256']==expected_sha
+    body_30q=release_cases(include_30q=True)['qsim_qasm3_30q_gpu_probability']
+    refused=client.post('/api/jobs',json=body_30q,
+        headers={'Authorization':'Bearer synthetic-api-key','Idempotency-Key':'refused-30q'})
+    assert refused.status_code==422,refused.text
 '''
     completed=subprocess.run([sys.executable,'-c',code,image,CUDA_IMAGE,NATIVE_SHA],
                              env=env,capture_output=True,text=True,timeout=30)
@@ -804,7 +875,9 @@ def test_capture_preserves_api_worker_image_for_recovery(tmp_path,monkeypatch):
         if role=='api':
             env += [{'name':'QSIM_PHYSICS_ENABLED','value':'0'},
                     {'name':'QSIM_GPU_ROUTING_ENABLED','value':'1'},
-                    {'name':'QSIM_GPU_28Q_ENABLED','value':'0'}]
+                    {'name':'QSIM_GPU_28Q_ENABLED','value':'1'},
+                    {'name':'QSIM_GPU_30Q_ENABLED','value':'0'},
+                    {'name':'QSIM_GPU_30Q_SPEND_CAP_CENTS','value':'5000'}]
         return json.dumps({'spec':{'replicas':1,'strategy':{'type':'Recreate'},'template':{'spec':{'containers':[
             {'name':role,'image':'prior-role','env':env}]}}}})
     monkeypatch.setattr(deploy,'kube',kube)
@@ -813,13 +886,17 @@ def test_capture_preserves_api_worker_image_for_recovery(tmp_path,monkeypatch):
         'image':'prior-role',
         'physics_enabled':'0',
         'gpu_routing_enabled':'1',
+        'gpu_28q_enabled':'1',
+        'gpu_30q_enabled':'0',
         'worker_image':image,
         'cuda_worker_image':prior_cuda,
         'cuda_native_sha256':prior_sha,
         'gpu_env':{
             'QSIM_CUDA_NATIVE_SHA256':prior_sha,
             'QSIM_CUDA_WORKER_IMAGE':prior_cuda,
-            'QSIM_GPU_28Q_ENABLED':'0',
+            'QSIM_GPU_28Q_ENABLED':'1',
+            'QSIM_GPU_30Q_ENABLED':'0',
+            'QSIM_GPU_30Q_SPEND_CAP_CENTS':'5000',
             'QSIM_GPU_ROUTING_ENABLED':'1',
         },
     }
@@ -999,12 +1076,13 @@ def test_verify_managed_receipt_cloud_branch():
         'managed_scope': scope,
         'managed_name': managed_job_name(scope, job_id, 'verifier'),
         'managed_id': 7,
+        'intent_at': 3,
         'terminal_at': 5,
         'retired_at': 6,
         'allocation': {
             'allocation_kind': 'cloud_managed', 'provider': 'runpod',
             'cluster': 'wqs-runpod-7', 'worker_image': CUDA_IMAGE,
-            'gpus': 1, 'observed_at': 4,
+            'gpus': 1, 'observed_at': 4, 'retired_at': 6,
         },
     }
     with pytest.raises(ValueError):
@@ -1012,6 +1090,124 @@ def test_verify_managed_receipt_cloud_branch():
     assert release.verify_managed_receipt(
         record, CUDA_IMAGE, job_id, 'verifier', gpus=1, memory=16, storage=30, allow_cloud=True
     ) == (scope, 7)
+    # Single post-terminal observation (observed_at == retired_at) is valid for cloud_managed.
+    post_only = copy.deepcopy(record)
+    post_only['allocation']['observed_at'] = 6
+    assert release.verify_managed_receipt(
+        post_only, CUDA_IMAGE, job_id, 'verifier', gpus=1, memory=16, storage=30, allow_cloud=True
+    ) == (scope, 7)
+    # Cloud negative checks: unallowlisted provider, missing/wrong retired_at, bad intent_at, gpus=0.
+    for mutate in (
+        lambda r: r['allocation'].update(provider='aws'),
+        lambda r: r['allocation'].pop('retired_at'),
+        lambda r: r['allocation'].update(retired_at=7),
+        lambda r: r.update(intent_at=6),
+        lambda r: r['allocation'].update(gpus=0),
+    ):
+        bad = copy.deepcopy(record)
+        mutate(bad)
+        with pytest.raises(ValueError):
+            release.verify_managed_receipt(
+                bad, CUDA_IMAGE, job_id, 'verifier', gpus=1, memory=16, storage=30, allow_cloud=True
+            )
+
+
+def test_schema4_increment2_disabled_30q_and_historical_inc1_compat():
+    inc1 = evidence(include_28q=False)
+    with pytest.raises(ValueError):
+        release.verify_acceptance(inc1, SHA)
+    release.verify_acceptance(inc1, SHA, include_28q=False)
+
+    inc2 = evidence(managed_cpu=True)
+    release.verify_acceptance(inc2, SHA, worker_image=WORKER_IMAGE,
+                              cuda_worker_image=CUDA_IMAGE, cuda_native_sha=NATIVE_SHA)
+    for mutate in (
+        lambda r: r.update(disabled_30q_verified=False),
+        lambda r: r.pop('disabled_30q_verified'),
+        lambda r: r.update(capabilities_max_qubits=26),
+        lambda r: r.update(capabilities_max_qubits=30),
+        lambda r: r.update(capabilities_max_qubits=True),
+        lambda r: r['jobs']['qsim_qasm3_28q_gpu_sample'].update(profile_id='qsim-gpu-26q-v1'),
+        lambda r: r['jobs']['qsim_qasm3_28q_gpu_probability']['allocation'].update(
+            allocation_kind='cloud_managed', provider='runpod', retired_at=6,
+        ),
+        lambda r: r['jobs']['qsim_qasm3_28q_gpu_sample']['allocation'].update(
+            allocation_kind='cloud_managed', provider='runpod', retired_at=6,
+        ),
+    ):
+        bad = copy.deepcopy(inc2)
+        mutate(bad)
+        with pytest.raises(ValueError):
+            release.verify_acceptance(bad, SHA, worker_image=WORKER_IMAGE,
+                                      cuda_worker_image=CUDA_IMAGE, cuda_native_sha=NATIVE_SHA)
+
+
+def test_schema4_optional_30q_cloud_and_k8s_acceptance():
+    cloud_receipt = evidence(managed_cpu=True, include_28q=True, include_30q=True, cloud_30q=True)
+    release.verify_acceptance(
+        cloud_receipt, SHA, include_28q=True, include_30q=True,
+        worker_image=WORKER_IMAGE, cuda_worker_image=CUDA_IMAGE, cuda_native_sha=NATIVE_SHA,
+    )
+    k8s_receipt = evidence(managed_cpu=True, include_28q=True, include_30q=True, cloud_30q=False)
+    release.verify_acceptance(
+        k8s_receipt, SHA, include_28q=True, include_30q=True,
+        worker_image=WORKER_IMAGE, cuda_worker_image=CUDA_IMAGE, cuda_native_sha=NATIVE_SHA,
+    )
+    # 30q receipt must not satisfy default (include_30q=False) acceptance.
+    with pytest.raises(ValueError):
+        release.verify_acceptance(cloud_receipt, SHA)
+    # Cloud allocation on 26q or 28q MUST be rejected even when include_30q=True!
+    for forbidden_case in ('qsim_qasm3_26q_gpu_probability', 'qsim_qasm3_28q_gpu_probability', 'qsim_qasm3_28q_gpu_sample'):
+        bad = copy.deepcopy(cloud_receipt)
+        bad['jobs'][forbidden_case]['allocation'] = {
+            'allocation_kind': 'cloud_managed', 'provider': 'runpod',
+            'cluster': bad['jobs'][forbidden_case]['allocation']['cluster'],
+            'worker_image': CUDA_IMAGE, 'gpus': 1, 'observed_at': 6, 'retired_at': 6, 'backend': 'cuda',
+        }
+        with pytest.raises(ValueError):
+            release.verify_acceptance(
+                bad, SHA, include_28q=True, include_30q=True,
+                worker_image=WORKER_IMAGE, cuda_worker_image=CUDA_IMAGE, cuda_native_sha=NATIVE_SHA,
+            )
+    # Wrong max_qubits, infra_kind mismatch, or unallowlisted cloud provider on 30q fails.
+    for mutate in (
+        lambda r: r.update(capabilities_max_qubits=28),
+        lambda r: r.update(gpu_30q_infra_kind='k8s'),
+        lambda r: r.update(gpu_30q_infra_kind='other'),
+        lambda r: r['jobs']['qsim_qasm3_30q_gpu_probability'].pop('infra_kind'),
+        lambda r: r['jobs']['qsim_qasm3_28q_gpu_probability'].update(infra_kind='cloud'),
+        lambda r: r['jobs']['qsim_qasm3_30q_gpu_probability']['allocation'].update(provider='other'),
+        lambda r: r['jobs']['qsim_qasm3_30q_gpu_probability']['allocation'].pop('retired_at'),
+    ):
+        bad = copy.deepcopy(cloud_receipt)
+        mutate(bad)
+        with pytest.raises(ValueError):
+            release.verify_acceptance(
+                bad, SHA, include_28q=True, include_30q=True,
+                worker_image=WORKER_IMAGE, cuda_worker_image=CUDA_IMAGE, cuda_native_sha=NATIVE_SHA,
+            )
+    # k8s-backed 30q release MUST reject cloud_managed allocation!
+    spoofed_k8s_30q = copy.deepcopy(k8s_receipt)
+    spoofed_k8s_30q['jobs']['qsim_qasm3_30q_gpu_probability']['allocation'] = {
+        'allocation_kind': 'cloud_managed', 'provider': 'runpod',
+        'cluster': spoofed_k8s_30q['jobs']['qsim_qasm3_30q_gpu_probability']['allocation']['cluster'],
+        'worker_image': CUDA_IMAGE, 'gpus': 1, 'observed_at': 6, 'retired_at': 6, 'backend': 'cuda',
+    }
+    with pytest.raises(ValueError, match='cloud job allocation'):
+        release.verify_acceptance(
+            spoofed_k8s_30q, SHA, include_28q=True, include_30q=True,
+            worker_image=WORKER_IMAGE, cuda_worker_image=CUDA_IMAGE, cuda_native_sha=NATIVE_SHA,
+        )
+    # cloud-backed 30q release MUST reject non-cloud allocation!
+    spoofed_cloud_30q = copy.deepcopy(cloud_receipt)
+    spoofed_cloud_30q['jobs']['qsim_qasm3_30q_gpu_probability']['allocation'] = copy.deepcopy(
+        k8s_receipt['jobs']['qsim_qasm3_30q_gpu_probability']['allocation']
+    )
+    with pytest.raises(ValueError, match='cloud_managed'):
+        release.verify_acceptance(
+            spoofed_cloud_30q, SHA, include_28q=True, include_30q=True,
+            worker_image=WORKER_IMAGE, cuda_worker_image=CUDA_IMAGE, cuda_native_sha=NATIVE_SHA,
+        )
 
 
 def test_same_sha_replay_verifies_schema4_cuda_identity(tmp_path, services):

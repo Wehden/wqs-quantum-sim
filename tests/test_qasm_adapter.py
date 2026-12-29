@@ -150,3 +150,42 @@ def test_remote_child_has_package_cwd_and_no_credentials(monkeypatch, capsys):
     assert worker.remote() == 1
     assert callbacks[-1]['status'] == 'FAILED'
     assert 'private circuit source' not in capsys.readouterr().err
+
+
+def test_prepare_preserves_default_26q_65536_limits_and_supports_explicit_tier_ceilings():
+    def qasm3(qubits, *, extra='', pad_to=0):
+        body = f'OPENQASM 3.0; include "stdgates.inc"; qubit[{qubits}] q; x q[0]; {extra}'
+        if pad_to > len(body):
+            body += '\n// ' + ('a' * (pad_to - len(body) - 4))
+        return dict(engine='qsim', input_format='qasm3', operation='basis_probabilities', circuit=body)
+
+    # Default CPU/legacy ceiling stays strictly (26, 65536).
+    _, meta26 = prepare(qasm3(26))
+    assert len(meta26['qubits']) == 26
+    with pytest.raises(ValueError, match='^resource_limit: register allocation'):
+        prepare(qasm3(27))
+    with pytest.raises(ValueError, match='^resource_limit: circuit size'):
+        prepare(qasm3(26, pad_to=65537))
+
+    # Explicit 28q ceiling accepts 27-28q (including custom gates and >65536 up to 131072 chars).
+    custom_28 = qasm3(28, extra='gate myg a, b { cx a, b; } myg q[0], q[1];', pad_to=70000)
+    assert len(custom_28['circuit']) == 70000
+    _, meta28 = prepare(custom_28, max_qubits=28, max_circuit_chars=131072)
+    assert len(meta28['qubits']) == 28
+    assert meta28['custom_gates'] is True
+    with pytest.raises(ValueError, match='^resource_limit: register allocation'):
+        prepare(qasm3(29), max_qubits=28, max_circuit_chars=131072)
+
+    # Explicit 30q ceiling accepts 29-30q up to 131072 chars and rejects 31q / >131072 / invalid bounds.
+    _, meta30 = prepare(qasm3(30, pad_to=131072), max_qubits=30, max_circuit_chars=131072)
+    assert len(meta30['qubits']) == 30
+    with pytest.raises(ValueError, match='^resource_limit: register allocation'):
+        prepare(qasm3(31), max_qubits=30, max_circuit_chars=131072)
+    with pytest.raises(ValueError, match='^resource_limit: circuit size'):
+        prepare(qasm3(30, pad_to=131073), max_qubits=30, max_circuit_chars=131072)
+    with pytest.raises(ValueError, match='^resource_limit: qubit limit'):
+        prepare(qasm3(26), max_qubits=31, max_circuit_chars=65536)
+    with pytest.raises(ValueError, match='^resource_limit: qubit limit'):
+        prepare(qasm3(26), max_qubits=True, max_circuit_chars=65536)
+    with pytest.raises(ValueError, match='^resource_limit: circuit size'):
+        prepare(qasm3(26), max_qubits=26, max_circuit_chars=131073)

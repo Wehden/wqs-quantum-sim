@@ -1,6 +1,7 @@
 import math
 from typing import Literal, Annotated, ClassVar
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator, BeforeValidator
+from . import gpu_routing
 from .qasm_adapter import SUPPORTED_COMBINATIONS
 
 
@@ -38,7 +39,7 @@ class Submission(BaseModel):
     engine: Literal["clifft", "qsim", "aer"] = "clifft"
     model_config = ConfigDict(extra="forbid", strict=True)
     name: str = Field(default="Untitled circuit", min_length=1, max_length=80)
-    circuit: str = Field(min_length=1, max_length=65536)
+    circuit: str = Field(min_length=1, max_length=131072)
     shots: int = Field(default=1000, ge=1, le=10000)
     seed: int = Field(default=42, ge=0, le=2**63-1)
     input_format: Literal["stim", "qasm2", "qasm3"] = "stim"
@@ -76,7 +77,69 @@ class Submission(BaseModel):
         if self.input_format == "qasm3" or (self.input_format == "qasm2" and self.operation == "sample"):
             if self.operation not in SUPPORTED_COMBINATIONS.get(self.engine, {}).get(self.input_format, ()):
                 raise ValueError("This QASM operation requires a supported engine; select a documented engine and operation")
+        self._validate_circuit_length_and_tier()
         return self
+
+    def _validate_circuit_length_and_tier(self):
+        if self.input_format not in ("qasm2", "qasm3"):
+            if len(self.circuit) > 65536:
+                raise ValueError("Circuit exceeds the 65,536-character limit")
+            return
+
+        classification = gpu_routing.classify_qasm(self.circuit, self.input_format)
+        width = classification.declared_qubits
+        expected_header = "2.0" if self.input_format == "qasm2" else "3.0"
+
+        if len(self.circuit) > 65536:
+            if (
+                self.engine != "qsim"
+                or width not in (27, 28, 29, 30)
+                or classification.header_version != expected_header
+                or classification.has_unsupported_include
+                or classification.uncertain
+            ):
+                raise ValueError(
+                    "Circuits exceeding 65,536 characters require verified 27–30 qubit qsim OpenQASM"
+                )
+
+        if self.engine == "clifft" or width is None or width <= 26:
+            return
+
+        if self.engine != "qsim":
+            raise ValueError("Circuits with more than 26 qubits are not supported on this engine")
+        if width > 30:
+            raise ValueError("Circuits exceeding 30 qubits are not supported")
+        if (
+            classification.header_version != expected_header
+            or classification.has_unsupported_include
+            or classification.uncertain
+        ):
+            raise ValueError(
+                "Circuits with 27–30 qubits require a matching OpenQASM header, allowlisted includes, and supported syntax"
+            )
+        if self.input_format == "qasm3" and set(classification.declared_inputs) != set(self.bindings):
+            raise ValueError("Declared OpenQASM 3 inputs must match provided bindings for 27–30 qubit circuits")
+
+        if self.operation == "basis_probabilities":
+            if self.input_format != "qasm3":
+                raise ValueError("Basis probabilities for 27–30 qubits require OpenQASM 3")
+            if not self.bitstrings or len(self.bitstrings[0]) != width:
+                raise ValueError("Bitstring length must match declared qubit count")
+            if classification.declared_classical != 0:
+                raise ValueError("Basis probabilities for 27–30 qubits do not allow classical registers")
+            if classification.has_disallowed_control_or_nonunitary:
+                raise ValueError(
+                    "Basis probabilities for 27–30 qubits require unitary OpenQASM 3 without control flow or non-unitary statements"
+                )
+        elif self.operation == "sample":
+            if width > 28:
+                raise ValueError("Sampling is not supported for 29–30 qubit circuits")
+            if self.shots > 4096:
+                raise ValueError("Sampling for 27–28 qubit circuits accepts at most 4,096 shots")
+            if classification.declared_classical < 1:
+                raise ValueError("Sampling for 27–28 qubit circuits requires at least one declared classical bit")
+            if classification.declared_classical * self.shots > 1_000_000:
+                raise ValueError("Classical sample output exceeds 1,000,000 cells")
 
 
 class StimSubmission(BaseModel):
@@ -92,7 +155,7 @@ class QasmSubmission(BaseModel):
     engine: Literal["clifft", "qsim", "aer"] = "clifft"
     model_config = ConfigDict(extra="forbid", strict=True)
     name: str = Field(default="Untitled circuit", min_length=1, max_length=80)
-    circuit: str = Field(min_length=1, max_length=65536)
+    circuit: str = Field(min_length=1, max_length=131072)
     operation: Literal["sample", "basis_probabilities"] = "basis_probabilities"
     shots: int = Field(default=1000, ge=1, le=10000)
     seed: int = Field(default=42, ge=0, le=2**63-1)

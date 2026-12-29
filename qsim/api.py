@@ -1,6 +1,7 @@
 import re
 import base64
 import binascii
+import collections
 import io
 import json
 import math
@@ -170,16 +171,152 @@ _GPU_PROB_SUMMARY_KEYS = frozenset({
     "execution_seconds",
     "elapsed_seconds",
 })
+_GPU_SAMPLE_SUMMARY_KEYS = frozenset({
+    "result_schema",
+    "engine",
+    "importer",
+    "input_format",
+    "operation",
+    "shots",
+    "seed",
+    "qubits",
+    "registers",
+    "counts",
+    "counts_truncated",
+    "preview",
+    "preview_truncated",
+    "compile_seconds",
+    "execution_seconds",
+    "elapsed_seconds",
+})
 _GPU_MAX_NPZ_BYTES = 9 * 1024 * 1024
 _GPU_MAX_UNCOMPRESSED_BYTES = 2 * 1024 * 1024
 _GPU_MAX_NPY_HEADER_BYTES = 4096
 _GPU_VERSION_ENGINE_RE = re.compile(r"qsim [A-Za-z0-9._+-]{1,64}")
 _GPU_VERSION_IMPORTER_RE = re.compile(r"cirq [A-Za-z0-9._+-]{1,64}")
+_GPU_REGISTER_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,255}")
 
 
-def _reserve_gpu_spend(db, job_id, context, now):
-    """Increment 2 spend-reservation hook (no-op in Increment 1)."""
-    return None
+def _reserve_gpu_spend(db, job_id, context, now, gpu_cfg=None):
+    """Reserve in-flight slot and spend cap for qsim-gpu-30q-v1 inside BEGIN IMMEDIATE."""
+    if not gpu_routing.is_gpu_circuit_context(context) or context.get("tier_id") != "qsim-gpu-30q-v1":
+        return None
+    if gpu_cfg is None:
+        gpu_cfg = settings.gpu_routing_config()
+    tier_30q = gpu_cfg.get("tier_30q") if isinstance(gpu_cfg, dict) else None
+    if not isinstance(tier_30q, dict) or not tier_30q.get("valid"):
+        raise HTTPException(
+            503,
+            "30-qubit GPU tier configuration unavailable; retry later",
+            headers={"Retry-After": "300"},
+        )
+    budget_epoch = tier_30q["budget_epoch"]
+    reserve_cents = tier_30q["reserve_cents"]
+    hourly_rate_cents = tier_30q["hourly_rate_cents"]
+    spend_cap_cents = tier_30q["spend_cap_cents"]
+    max_inflight = tier_30q["max_inflight"]
+    min_billable_seconds = tier_30q["min_billable_seconds"]
+
+    in_flight = db.execute(
+        "SELECT COUNT(*) FROM gpu_spend_ledger WHERE tier_id=? AND settled_cents IS NULL",
+        ("qsim-gpu-30q-v1",),
+    ).fetchone()[0]
+    if in_flight >= max_inflight:
+        raise HTTPException(
+            503,
+            "30-qubit GPU concurrency limit reached; retry later",
+            headers={"Retry-After": "300"},
+        )
+    committed = db.execute(
+        "SELECT COALESCE(SUM(COALESCE(settled_cents, reserved_cents)), 0) "
+        "FROM gpu_spend_ledger WHERE tier_id=? AND budget_epoch=?",
+        ("qsim-gpu-30q-v1", budget_epoch),
+    ).fetchone()[0]
+    if committed + reserve_cents > spend_cap_cents:
+        raise HTTPException(
+            503,
+            "30-qubit GPU spend cap reached; retry later",
+            headers={"Retry-After": "300"},
+        )
+    db.execute(
+        """INSERT INTO gpu_spend_ledger
+           (job_id, tier_id, budget_epoch, reserved_cents, hourly_rate_cents,
+            min_billable_seconds, settled_cents, created, settled_at)
+           VALUES (?, ?, ?, ?, ?, ?, NULL, ?, NULL)""",
+        (
+            job_id,
+            "qsim-gpu-30q-v1",
+            budget_epoch,
+            reserve_cents,
+            hourly_rate_cents,
+            min_billable_seconds,
+            now,
+        ),
+    )
+    return budget_epoch
+
+
+def _read_bounded_npz_members(artifact: bytes, expected_members: set[str]) -> dict[str, tuple[tuple[int, ...], np.dtype]]:
+    """Verify ZIP structure, bounded streaming decompression, and NPY headers before np.load."""
+    with zipfile.ZipFile(io.BytesIO(artifact)) as archive:
+        members = archive.infolist()
+        if len(members) != len(expected_members) or {m.filename for m in members} != expected_members:
+            raise ValueError()
+        if any(
+            m.flag_bits & 1
+            or m.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
+            or m.file_size < 0
+            for m in members
+        ):
+            raise ValueError()
+        if sum(m.file_size for m in members) > _GPU_MAX_UNCOMPRESSED_BYTES:
+            raise ValueError()
+        total_decompressed = 0
+        member_bytes: dict[str, bytes] = {}
+        for member in members:
+            remaining = _GPU_MAX_UNCOMPRESSED_BYTES - total_decompressed
+            member_limit = min(remaining, member.file_size)
+            member_read = 0
+            chunks: list[bytes] = []
+            with archive.open(member) as stream:
+                while True:
+                    to_read = min(65536, member_limit - member_read + 1)
+                    chunk = stream.read(to_read)
+                    if not chunk:
+                        break
+                    member_read += len(chunk)
+                    if member_read > member_limit:
+                        raise ValueError()
+                    chunks.append(chunk)
+            if member_read != member.file_size:
+                raise ValueError()
+            total_decompressed += member_read
+            member_bytes[member.filename] = b"".join(chunks)
+
+    headers: dict[str, tuple[tuple[int, ...], np.dtype]] = {}
+    for filename, payload_bytes in member_bytes.items():
+        buf = io.BytesIO(payload_bytes)
+        version = np.lib.format.read_magic(buf)
+        if version not in ((1, 0), (2, 0)):
+            raise ValueError()
+        reader = (
+            np.lib.format.read_array_header_1_0
+            if version == (1, 0)
+            else np.lib.format.read_array_header_2_0
+        )
+        shape, _, dtype = reader(buf, max_header_size=_GPU_MAX_NPY_HEADER_BYTES)
+        header_end = buf.tell()
+        if (
+            header_end > _GPU_MAX_NPY_HEADER_BYTES
+            or dtype.hasobject
+            or dtype.fields is not None
+            or not dtype.isnative
+            or any(type(dim) is not int or dim < 0 for dim in shape)
+            or math.prod(shape) * dtype.itemsize != len(payload_bytes) - header_end
+        ):
+            raise ValueError()
+        headers[filename] = (shape, dtype)
+    return headers
 
 
 def _validate_gpu_circuit_callback(
@@ -225,136 +362,205 @@ def _validate_gpu_circuit_callback(
             raise ValueError()
 
         adm = valid_ctx["admission_summary"]
-        if adm["operation"] != "basis_probabilities" or request.get("operation") != "basis_probabilities":
+        exe = valid_ctx["worker_profile"]["execution"]
+        operation = adm["operation"]
+        if operation != request.get("operation") or operation not in ("basis_probabilities", "sample"):
             raise ValueError()
 
-        req_bitstrings = request.get("bitstrings")
-        if not isinstance(req_bitstrings, list) or not req_bitstrings:
-            raise ValueError()
         width = adm["declared_qubits"]
-        n_bs = len(req_bitstrings)
-        expected_order = request.get("bit_order", "big")
+        if operation == "basis_probabilities":
+            req_bitstrings = request.get("bitstrings")
+            if not isinstance(req_bitstrings, list) or not req_bitstrings:
+                raise ValueError()
+            n_bs = len(req_bitstrings)
+            expected_order = request.get("bit_order", "big")
 
-        if set(summary.keys()) != _GPU_PROB_SUMMARY_KEYS:
-            raise ValueError()
-        if (
-            not isinstance(summary["engine"], str)
-            or _GPU_VERSION_ENGINE_RE.fullmatch(summary["engine"]) is None
-            or not isinstance(summary["importer"], str)
-            or _GPU_VERSION_IMPORTER_RE.fullmatch(summary["importer"]) is None
-            or summary["input_format"] != request.get("input_format")
-            or summary["operation"] != "basis_probabilities"
-            or type(summary["qubits"]) is not int
-            or summary["qubits"] != width
-            or type(summary["bitstrings"]) is not list
-            or summary["bitstrings"] != req_bitstrings
-            or summary["bit_order"] != expected_order
-            or summary["precision"] != "single"
-        ):
-            raise ValueError()
-        for timing_key in ("compile_seconds", "execution_seconds", "elapsed_seconds"):
-            val = summary[timing_key]
-            if type(val) not in (int, float) or not math.isfinite(val) or float(val) < 0.0:
-                raise ValueError()
-        summary_probs_raw = summary["probabilities"]
-        if (
-            type(summary_probs_raw) is not list
-            or len(summary_probs_raw) != n_bs
-            or any(
-                type(p) not in (int, float) or not math.isfinite(p) or float(p) < 0.0 or float(p) > 1.001
-                for p in summary_probs_raw
-            )
-        ):
-            raise ValueError()
-
-        expected_members = {"bitstrings.npy", "probabilities.npy"}
-        with zipfile.ZipFile(io.BytesIO(artifact)) as archive:
-            members = archive.infolist()
-            if len(members) != len(expected_members) or {m.filename for m in members} != expected_members:
-                raise ValueError()
-            if any(
-                m.flag_bits & 1
-                or m.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
-                or m.file_size < 0
-                for m in members
-            ):
-                raise ValueError()
-            if sum(m.file_size for m in members) > _GPU_MAX_UNCOMPRESSED_BYTES:
-                raise ValueError()
-            total_decompressed = 0
-            member_bytes: dict[str, bytes] = {}
-            for member in members:
-                remaining = _GPU_MAX_UNCOMPRESSED_BYTES - total_decompressed
-                member_limit = min(remaining, member.file_size)
-                member_read = 0
-                chunks: list[bytes] = []
-                with archive.open(member) as stream:
-                    while True:
-                        to_read = min(65536, member_limit - member_read + 1)
-                        chunk = stream.read(to_read)
-                        if not chunk:
-                            break
-                        member_read += len(chunk)
-                        if member_read > member_limit:
-                            raise ValueError()
-                        chunks.append(chunk)
-                if member_read != member.file_size:
-                    raise ValueError()
-                total_decompressed += member_read
-                member_bytes[member.filename] = b"".join(chunks)
-
-        for filename, payload_bytes in member_bytes.items():
-            buf = io.BytesIO(payload_bytes)
-            version = np.lib.format.read_magic(buf)
-            if version not in ((1, 0), (2, 0)):
-                raise ValueError()
-            reader = (
-                np.lib.format.read_array_header_1_0
-                if version == (1, 0)
-                else np.lib.format.read_array_header_2_0
-            )
-            shape, _, dtype = reader(buf, max_header_size=_GPU_MAX_NPY_HEADER_BYTES)
-            header_end = buf.tell()
-            if (
-                header_end > _GPU_MAX_NPY_HEADER_BYTES
-                or dtype.hasobject
-                or dtype.fields is not None
-                or not dtype.isnative
-                or any(type(dim) is not int or dim < 0 for dim in shape)
-                or math.prod(shape) * dtype.itemsize != len(payload_bytes) - header_end
-            ):
-                raise ValueError()
-            if filename == "bitstrings.npy":
-                if shape != (n_bs,) or dtype.kind != "U" or dtype.itemsize != 4 * width:
-                    raise ValueError()
-            elif filename == "probabilities.npy":
-                if shape != (n_bs,) or dtype != np.dtype("float64"):
-                    raise ValueError()
-
-        with np.load(io.BytesIO(artifact), allow_pickle=False) as arrays:
-            if set(arrays.files) != {"bitstrings", "probabilities"}:
-                raise ValueError()
-            arr_bitstrings = arrays["bitstrings"]
-            arr_probs = arrays["probabilities"]
-            if (
-                arr_bitstrings.shape != (n_bs,)
-                or arr_bitstrings.dtype.kind != "U"
-                or arr_bitstrings.tolist() != req_bitstrings
-            ):
+            if set(summary.keys()) != _GPU_PROB_SUMMARY_KEYS:
                 raise ValueError()
             if (
-                arr_probs.shape != (n_bs,)
-                or arr_probs.dtype != np.dtype("float64")
-                or not np.all(np.isfinite(arr_probs))
-                or np.any(arr_probs < 0.0)
-                or np.any(arr_probs > 1.001)
+                not isinstance(summary["engine"], str)
+                or _GPU_VERSION_ENGINE_RE.fullmatch(summary["engine"]) is None
+                or not isinstance(summary["importer"], str)
+                or _GPU_VERSION_IMPORTER_RE.fullmatch(summary["importer"]) is None
+                or summary["input_format"] != request.get("input_format")
+                or summary["operation"] != "basis_probabilities"
+                or type(summary["qubits"]) is not int
+                or summary["qubits"] != width
+                or type(summary["bitstrings"]) is not list
+                or summary["bitstrings"] != req_bitstrings
+                or summary["bit_order"] != expected_order
+                or summary["precision"] != "single"
             ):
                 raise ValueError()
-            summary_probs = np.asarray(summary_probs_raw, dtype=np.float64)
-            if summary_probs.shape != arr_probs.shape or not np.allclose(
-                summary_probs, arr_probs, rtol=1e-12, atol=1e-15
+            for timing_key in ("compile_seconds", "execution_seconds", "elapsed_seconds"):
+                val = summary[timing_key]
+                if type(val) not in (int, float) or not math.isfinite(val) or float(val) < 0.0:
+                    raise ValueError()
+            summary_probs_raw = summary["probabilities"]
+            if (
+                type(summary_probs_raw) is not list
+                or len(summary_probs_raw) != n_bs
+                or any(
+                    type(p) not in (int, float) or not math.isfinite(p) or float(p) < 0.0 or float(p) > 1.001
+                    for p in summary_probs_raw
+                )
             ):
                 raise ValueError()
+
+            headers = _read_bounded_npz_members(artifact, {"bitstrings.npy", "probabilities.npy"})
+            bs_shape, bs_dtype = headers["bitstrings.npy"]
+            prob_shape, prob_dtype = headers["probabilities.npy"]
+            if bs_shape != (n_bs,) or bs_dtype.kind != "U" or bs_dtype.itemsize != 4 * width:
+                raise ValueError()
+            if prob_shape != (n_bs,) or prob_dtype != np.dtype("float64"):
+                raise ValueError()
+
+            with np.load(io.BytesIO(artifact), allow_pickle=False) as arrays:
+                if set(arrays.files) != {"bitstrings", "probabilities"}:
+                    raise ValueError()
+                arr_bitstrings = arrays["bitstrings"]
+                arr_probs = arrays["probabilities"]
+                if (
+                    arr_bitstrings.shape != (n_bs,)
+                    or arr_bitstrings.dtype.kind != "U"
+                    or arr_bitstrings.tolist() != req_bitstrings
+                ):
+                    raise ValueError()
+                if (
+                    arr_probs.shape != (n_bs,)
+                    or arr_probs.dtype != np.dtype("float64")
+                    or not np.all(np.isfinite(arr_probs))
+                    or np.any(arr_probs < 0.0)
+                    or np.any(arr_probs > 1.001)
+                ):
+                    raise ValueError()
+                summary_probs = np.asarray(summary_probs_raw, dtype=np.float64)
+                if summary_probs.shape != arr_probs.shape or not np.allclose(
+                    summary_probs, arr_probs, rtol=1e-12, atol=1e-15
+                ):
+                    raise ValueError()
+        else:
+            expected_shots = request.get("shots")
+            expected_seed = request.get("seed", 42)
+            max_shots = exe["max_shots"]
+            if (
+                type(expected_shots) is not int
+                or max_shots is None
+                or not (1 <= expected_shots <= max_shots)
+                or type(expected_seed) is not int
+                or not (0 <= expected_seed <= 2**63 - 1)
+            ):
+                raise ValueError()
+
+            if set(summary.keys()) != _GPU_SAMPLE_SUMMARY_KEYS:
+                raise ValueError()
+            if (
+                summary["result_schema"] != "qasm-samples/1"
+                or not isinstance(summary["engine"], str)
+                or _GPU_VERSION_ENGINE_RE.fullmatch(summary["engine"]) is None
+                or not isinstance(summary["importer"], str)
+                or _GPU_VERSION_IMPORTER_RE.fullmatch(summary["importer"]) is None
+                or summary["input_format"] != request.get("input_format")
+                or summary["operation"] != "sample"
+                or type(summary["shots"]) is not int
+                or summary["shots"] != expected_shots
+                or type(summary["seed"]) is not int
+                or summary["seed"] != expected_seed
+                or type(summary["qubits"]) is not int
+                or summary["qubits"] != width
+                or type(summary["counts_truncated"]) is not bool
+                or type(summary["preview_truncated"]) is not bool
+            ):
+                raise ValueError()
+            for timing_key in ("compile_seconds", "execution_seconds", "elapsed_seconds"):
+                val = summary[timing_key]
+                if type(val) not in (int, float) or not math.isfinite(val) or float(val) < 0.0:
+                    raise ValueError()
+
+            registers = summary["registers"]
+            if type(registers) is not list or not registers:
+                raise ValueError()
+            seen_regs: set[str] = set()
+            classical_width = 0
+            for reg in registers:
+                if type(reg) is not dict or set(reg.keys()) != {"name", "size", "offset"}:
+                    raise ValueError()
+                reg_name, reg_size, reg_offset = reg["name"], reg["size"], reg["offset"]
+                if (
+                    not isinstance(reg_name, str)
+                    or _GPU_REGISTER_NAME_RE.fullmatch(reg_name) is None
+                    or reg_name in seen_regs
+                    or type(reg_size) is not int
+                    or reg_size < 1
+                    or type(reg_offset) is not int
+                    or reg_offset != classical_width
+                ):
+                    raise ValueError()
+                seen_regs.add(reg_name)
+                classical_width += reg_size
+            if classical_width < 1 or classical_width * expected_shots > 1_000_000:
+                raise ValueError()
+            if isinstance(request.get("circuit"), str):
+                cls = gpu_routing.classify_qasm(request["circuit"], request["input_format"])
+                if cls.declared_classical != classical_width:
+                    raise ValueError()
+
+            counts = summary["counts"]
+            if type(counts) is not dict or len(counts) > 256:
+                raise ValueError()
+            counts_total = 0
+            for key, count in counts.items():
+                if (
+                    not isinstance(key, str)
+                    or len(key) != classical_width
+                    or not (set(key) <= {"0", "1"})
+                    or type(count) is not int
+                    or not (1 <= count <= expected_shots)
+                ):
+                    raise ValueError()
+                counts_total += count
+            if counts_total > expected_shots:
+                raise ValueError()
+
+            preview = summary["preview"]
+            if type(preview) is not list or len(preview) > min(20, expected_shots):
+                raise ValueError()
+            for row in preview:
+                if (
+                    type(row) is not list
+                    or len(row) != classical_width
+                    or any(type(bit) is not int or bit not in (0, 1) for bit in row)
+                ):
+                    raise ValueError()
+
+            headers = _read_bounded_npz_members(artifact, {"classical_memory.npy"})
+            mem_shape, mem_dtype = headers["classical_memory.npy"]
+            if mem_shape != (expected_shots, classical_width) or mem_dtype != np.dtype("uint8"):
+                raise ValueError()
+
+            with np.load(io.BytesIO(artifact), allow_pickle=False) as arrays:
+                if set(arrays.files) != {"classical_memory"}:
+                    raise ValueError()
+                arr_mem = arrays["classical_memory"]
+                if (
+                    arr_mem.shape != (expected_shots, classical_width)
+                    or arr_mem.dtype != np.dtype("uint8")
+                    or not np.all((arr_mem == 0) | (arr_mem == 1))
+                ):
+                    raise ValueError()
+                actual_counts = collections.Counter(
+                    "".join(map(str, row)) for row in arr_mem.tolist()
+                )
+                if any(actual_counts.get(k) != v for k, v in counts.items()):
+                    raise ValueError()
+                if summary["counts_truncated"] != (len(counts) < len(actual_counts)):
+                    raise ValueError()
+                if not summary["counts_truncated"] and len(counts) != len(actual_counts):
+                    raise ValueError()
+                if preview != arr_mem[:len(preview)].tolist():
+                    raise ValueError()
+                if summary["preview_truncated"] != (len(preview) < expected_shots):
+                    raise ValueError()
 
         return validated_telemetry
     except (
@@ -424,41 +630,75 @@ def enqueue(body,user,idempotency_key):
             raise HTTPException(503, 'Release maintenance: retry new submissions later', headers={'Retry-After': '60'})
 
         directory = settings.DATA / job_id
+        gpu_cfg = None
         if not physics and body.engine == "qsim" and body.input_format in ("qasm2", "qasm3"):
             gpu_cfg = settings.gpu_routing_config()
             request_dict = body.model_dump()
             classification = gpu_routing.classify_qasm(body.circuit, body.input_format)
+            width = classification.declared_qubits
+            enable_30q = gpu_cfg["enable_28q"] and gpu_cfg["enable_30q"]
+            if width in (27, 28) and not (gpu_cfg["enabled"] and gpu_cfg["enable_28q"]):
+                raise HTTPException(422, "27–28 qubit GPU tier is not enabled")
+            if width in (29, 30) and not (gpu_cfg["enabled"] and enable_30q):
+                raise HTTPException(422, "29–30 qubit GPU tier is not enabled")
             tier_id = gpu_routing.select_qsim_tier(
                 request_dict,
                 classification,
                 gpu_enabled=gpu_cfg["enabled"],
-                enable_28q=False,
-                enable_30q=False,
+                enable_28q=gpu_cfg["enable_28q"],
+                enable_30q=enable_30q,
             )
+            if width is not None and width > 26 and tier_id is None:
+                raise HTTPException(422, "Request does not meet >26 qubit GPU tier requirements")
             if tier_id is not None:
-                if not gpu_cfg["cuda_config_valid"]:
-                    raise HTTPException(
-                        503,
-                        "GPU routing configuration unavailable; retry later",
-                        headers={"Retry-After": "60"},
-                    )
-                try:
-                    context = gpu_routing.make_gpu_execution_context(
-                        tier_id,
-                        classification,
-                        request_dict,
-                        image=gpu_cfg["cuda_worker_image"],
-                        native_sha256=gpu_cfg["cuda_native_sha256"],
-                        infra=gpu_cfg["infra"],
-                    )
-                except ValueError:
-                    raise HTTPException(
-                        503,
-                        "GPU routing configuration unavailable; retry later",
-                        headers={"Retry-After": "60"},
-                    ) from None
+                if tier_id == "qsim-gpu-30q-v1":
+                    tier_30q = gpu_cfg["tier_30q"]
+                    if not (gpu_cfg["cuda_config_valid"] and tier_30q["valid"]):
+                        raise HTTPException(
+                            503,
+                            "30-qubit GPU tier configuration unavailable; retry later",
+                            headers={"Retry-After": "300"},
+                        )
+                    try:
+                        context = gpu_routing.make_gpu_execution_context(
+                            tier_id,
+                            classification,
+                            request_dict,
+                            image=gpu_cfg["cuda_worker_image"],
+                            native_sha256=gpu_cfg["cuda_native_sha256"],
+                            infra=tier_30q["infra"],
+                            accelerators=tier_30q["accelerators"],
+                        )
+                    except ValueError:
+                        raise HTTPException(
+                            503,
+                            "30-qubit GPU tier configuration unavailable; retry later",
+                            headers={"Retry-After": "300"},
+                        ) from None
+                else:
+                    if not gpu_cfg["cuda_config_valid"]:
+                        raise HTTPException(
+                            503,
+                            "GPU routing configuration unavailable; retry later",
+                            headers={"Retry-After": "60"},
+                        )
+                    try:
+                        context = gpu_routing.make_gpu_execution_context(
+                            tier_id,
+                            classification,
+                            request_dict,
+                            image=gpu_cfg["cuda_worker_image"],
+                            native_sha256=gpu_cfg["cuda_native_sha256"],
+                            infra=gpu_cfg["infra"],
+                        )
+                    except ValueError:
+                        raise HTTPException(
+                            503,
+                            "GPU routing configuration unavailable; retry later",
+                            headers={"Retry-After": "60"},
+                        ) from None
 
-        _reserve_gpu_spend(db, job_id, context, now)
+        _reserve_gpu_spend(db, job_id, context, now, gpu_cfg)
 
         directory.mkdir(mode=0o700)
         # Only the controller reads this file; user tokens are never sent to compute pods.

@@ -3,29 +3,43 @@ import argparse
 import io
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
 import zipfile
+import zlib
 
 import numpy as np
 
 from tools.cd import release
 
 
-def cases(exported=None, *, include_gpu=True):
+def cases(exported=None, *, include_gpu=True, include_28q=True, include_30q=False):
     from qsim.release_probe import release_cases
-    return release_cases(exported, include_gpu=include_gpu)
+    return release_cases(
+        exported,
+        include_gpu=include_gpu,
+        include_28q=include_28q,
+        include_30q=include_30q,
+    )
 
 
 _GPU_PUBLIC_SUMMARY_KEYS = frozenset({
     'engine', 'importer', 'input_format', 'operation', 'qubits', 'bitstrings',
     'bit_order', 'probabilities', 'precision', 'compile_seconds',
     'execution_seconds', 'elapsed_seconds',
+})
+_GPU_SAMPLE_PUBLIC_SUMMARY_KEYS = frozenset({
+    'result_schema', 'engine', 'importer', 'input_format', 'operation',
+    'shots', 'seed', 'qubits', 'registers', 'counts', 'counts_truncated',
+    'preview', 'preview_truncated', 'compile_seconds', 'execution_seconds',
+    'elapsed_seconds',
 })
 _PUBLIC_JOB_KEYS = frozenset({'id', 'name', 'status', 'created', 'updated', 'error', 'summary'})
 _FORBIDDEN_PUBLIC_KEYS = frozenset({
@@ -45,7 +59,7 @@ _FORBIDDEN_PUBLIC_VALUE_RE = re.compile(
 )
 
 
-def _verify_public_redaction(state, *, is_gpu=False):
+def _verify_public_redaction(state, *, is_gpu=False, operation=None):
     if type(state) is not dict or not set(state) <= _PUBLIC_JOB_KEYS:
         raise ValueError('Public job response leaked unexpected top-level fields')
 
@@ -67,53 +81,217 @@ def _verify_public_redaction(state, *, is_gpu=False):
     walk(state)
     if is_gpu and state.get('status') == 'SUCCEEDED':
         summary = state.get('summary')
-        if type(summary) is not dict or set(summary) != _GPU_PUBLIC_SUMMARY_KEYS:
+        if type(summary) is not dict:
             raise ValueError('Public GPU job summary did not match allowlisted schema')
+        op = operation if operation is not None else summary.get('operation')
+        if op == 'basis_probabilities':
+            expected_keys = _GPU_PUBLIC_SUMMARY_KEYS
+        elif op == 'sample':
+            expected_keys = _GPU_SAMPLE_PUBLIC_SUMMARY_KEYS
+        else:
+            raise ValueError('Public GPU job summary did not match allowlisted schema')
+        if summary.get('operation') != op or set(summary) != expected_keys:
+            raise ValueError('Public GPU job summary did not match allowlisted schema')
+
+
+_GPU_MAX_NPZ_BYTES = 9 * 1024**2
+_GPU_MAX_UNCOMPRESSED_BYTES = 2 * 1024**2
+_GPU_MAX_NPY_HEADER_BYTES = 4096
+_TIER_30Q_INFRA_RE = re.compile(r'(?:k8s|runpod)(?:/[A-Za-z0-9_.-]+)?')
+
+
+def _load_bounded_gpu_npz(artifact, expected_members, validate_header):
+    """Verify ZIP streaming decompression bounds and NPY headers before np.load."""
+    if len(artifact) > _GPU_MAX_NPZ_BYTES:
+        raise ValueError('Oversized GPU smoke artifact')
+    try:
+        with zipfile.ZipFile(io.BytesIO(artifact)) as archive:
+            members = archive.infolist()
+            if len(members) != len(expected_members) or {m.filename for m in members} != set(expected_members):
+                raise ValueError('Invalid GPU smoke artifact archive')
+            if any(
+                m.flag_bits & 1
+                or m.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
+                or m.file_size < 0
+                for m in members
+            ):
+                raise ValueError('Invalid GPU smoke artifact archive')
+            if sum(m.file_size for m in members) > _GPU_MAX_UNCOMPRESSED_BYTES:
+                raise ValueError('Invalid GPU smoke artifact archive')
+            total_decompressed = 0
+            member_bytes = {}
+            for member in members:
+                remaining = _GPU_MAX_UNCOMPRESSED_BYTES - total_decompressed
+                member_limit = min(remaining, member.file_size)
+                member_read = 0
+                chunks = []
+                with archive.open(member) as stream:
+                    while True:
+                        to_read = min(65536, member_limit - member_read + 1)
+                        chunk = stream.read(to_read)
+                        if not chunk:
+                            break
+                        member_read += len(chunk)
+                        if member_read > member_limit:
+                            raise ValueError('GPU smoke artifact exceeded uncompressed limit')
+                        chunks.append(chunk)
+                if member_read != member.file_size:
+                    raise ValueError('GPU smoke artifact member size mismatch')
+                total_decompressed += member_read
+                member_bytes[member.filename] = b''.join(chunks)
+        for filename, payload_bytes in member_bytes.items():
+            buf = io.BytesIO(payload_bytes)
+            version = np.lib.format.read_magic(buf)
+            if version not in ((1, 0), (2, 0)):
+                raise ValueError('Unsupported GPU smoke NPY version')
+            reader = (
+                np.lib.format.read_array_header_1_0
+                if version == (1, 0)
+                else np.lib.format.read_array_header_2_0
+            )
+            shape, _, dtype = reader(buf, max_header_size=_GPU_MAX_NPY_HEADER_BYTES)
+            if dtype.hasobject or dtype.fields is not None or not dtype.isnative:
+                raise ValueError('Invalid GPU smoke NPY dtype')
+            validate_header(filename, shape, dtype)
+    except (zipfile.BadZipFile, zlib.error, EOFError):
+        raise ValueError('Invalid GPU smoke artifact archive') from None
+    with np.load(io.BytesIO(artifact), allow_pickle=False) as arrays:
+        return {key: arrays[key].copy() for key in arrays.files}
+
+
+def _load_gpu_prob_artifact(body, summary, artifact, *, width):
+    if (not isinstance(summary, dict)
+            or not str(summary.get('engine', '')).startswith('qsim ')
+            or summary.get('operation') != 'basis_probabilities'
+            or summary.get('input_format') != 'qasm3'
+            or summary.get('qubits') != width
+            or summary.get('bit_order') != body.get('bit_order', 'big')
+            or summary.get('bitstrings') != body['bitstrings']
+            or summary.get('precision') != 'single'):
+        raise ValueError('GPU smoke summary metadata mismatch')
+
+    def _check_header(filename, shape, dtype):
+        if filename == 'bitstrings.npy':
+            if shape != (64,) or dtype.kind != 'U' or dtype.itemsize > 4 * width:
+                raise ValueError('Invalid GPU smoke bitstrings header')
+        elif filename == 'probabilities.npy':
+            if shape != (64,) or dtype != np.dtype('float64'):
+                raise ValueError('Invalid GPU smoke probabilities header')
+
+    arrays = _load_bounded_gpu_npz(artifact, {'bitstrings.npy', 'probabilities.npy'}, _check_header)
+    if set(arrays) != {'bitstrings', 'probabilities'}:
+        raise ValueError('Unexpected GPU smoke NPZ fields')
+    if arrays['bitstrings'].tolist() != body['bitstrings']:
+        raise ValueError('GPU smoke bitstrings mismatch')
+    probabilities = arrays['probabilities']
+    if (probabilities.shape != (64,) or probabilities.dtype != np.dtype('float64')
+            or not np.all(np.isfinite(probabilities))
+            or np.any(probabilities < 0.0) or np.any(probabilities > 1.001)):
+        raise ValueError('Invalid GPU smoke probabilities')
+    summary_probs = np.asarray(summary.get('probabilities'), dtype=np.float64)
+    if (summary_probs.shape != (64,)
+            or not np.allclose(summary_probs, probabilities, rtol=1e-12, atol=1e-15)):
+        raise ValueError('GPU smoke summary/artifact probabilities mismatch')
+    return probabilities
 
 
 def _verify_qsim_gpu_reference(body, summary, artifact, *, name='qsim_qasm3_26q_gpu_probability'):
     if name != 'qsim_qasm3_26q_gpu_probability':
         raise ValueError('Unknown GPU acceptance case')
-    if len(artifact) > 9 * 1024**2:
-        raise ValueError('Oversized GPU smoke artifact')
-    if (not isinstance(summary, dict)
-            or not str(summary.get('engine', '')).startswith('qsim ')
-            or summary.get('operation') != 'basis_probabilities'
-            or summary.get('input_format') != 'qasm3'
-            or summary.get('qubits') != 26
-            or summary.get('bit_order') != body.get('bit_order', 'big')
-            or summary.get('bitstrings') != body['bitstrings']
-            or summary.get('precision') != 'single'):
-        raise ValueError('GPU smoke summary metadata mismatch')
-    with zipfile.ZipFile(io.BytesIO(artifact)) as archive:
-        members = archive.infolist()
-        if (len(members) != 2 or {m.filename for m in members} != {'bitstrings.npy', 'probabilities.npy'}
-                or any(m.flag_bits & 1 for m in members)
-                or sum(m.file_size for m in members) > 2 * 1024**2):
-            raise ValueError('Invalid GPU smoke artifact archive')
+    probabilities = _load_gpu_prob_artifact(body, summary, artifact, width=26)
     ref_path = Path(__file__).resolve().parents[2] / 'qsim' / 'cuda_release_reference.json'
     reference = json.loads(ref_path.read_text())
     ref_scaled = np.asarray(reference['probabilities_scale_2_26'], dtype=np.float64)
     ref_raw = ref_scaled / float(1 << 26)
-    with np.load(io.BytesIO(artifact), allow_pickle=False) as arrays:
-        if set(arrays.files) != {'bitstrings', 'probabilities'}:
-            raise ValueError('Unexpected GPU smoke NPZ fields')
-        if arrays['bitstrings'].tolist() != body['bitstrings']:
-            raise ValueError('GPU smoke bitstrings mismatch')
-        probabilities = arrays['probabilities']
-        if (probabilities.shape != (64,) or probabilities.dtype != np.dtype('float64')
-                or not np.all(np.isfinite(probabilities))
-                or np.any(probabilities < 0.0) or np.any(probabilities > 1.001)):
-            raise ValueError('Invalid GPU smoke probabilities')
-        summary_probs = np.asarray(summary.get('probabilities'), dtype=np.float64)
-        if (summary_probs.shape != (64,)
-                or not np.allclose(summary_probs, probabilities, rtol=1e-12, atol=1e-15)):
-            raise ValueError('GPU smoke summary/artifact probabilities mismatch')
-        if not np.allclose(probabilities * float(1 << 26), ref_scaled, atol=1e-3, rtol=3e-3):
-            raise ValueError('GPU smoke scaled probability parity mismatch')
-        if not np.all(np.abs(probabilities - ref_raw) <= 2e-6 + 2e-4 * np.abs(ref_raw)):
-            raise ValueError('GPU smoke raw probability parity mismatch')
+    if not np.allclose(probabilities * float(1 << 26), ref_scaled, atol=1e-3, rtol=3e-3):
+        raise ValueError('GPU smoke scaled probability parity mismatch')
+    if not np.all(np.abs(probabilities - ref_raw) <= 2e-6 + 2e-4 * np.abs(ref_raw)):
+        raise ValueError('GPU smoke raw probability parity mismatch')
     return {'reference_sha256': reference['source_artifact_sha256']}
+
+
+def _verify_qsim_28q_gpu_reference(body, summary, artifact):
+    probabilities = _load_gpu_prob_artifact(body, summary, artifact, width=28)
+    ref_path = Path(__file__).resolve().parents[2] / 'qsim' / 'cuda_28q_release_reference.json'
+    reference = json.loads(ref_path.read_text())
+    if reference.get('bitstrings') != body['bitstrings']:
+        raise ValueError('GPU 28q reference bitstrings mismatch')
+    ref_scaled = np.asarray(reference['probabilities_scale_2_28'], dtype=np.float64)
+    ref_raw = np.asarray(reference['probabilities'], dtype=np.float64)
+    if not np.allclose(probabilities * float(1 << 28), ref_scaled, atol=1e-3, rtol=3e-3):
+        raise ValueError('GPU 28q scaled probability parity mismatch')
+    if not np.all(np.abs(probabilities - ref_raw) <= 2e-6 + 2e-4 * np.abs(ref_raw)):
+        raise ValueError('GPU 28q raw probability parity mismatch')
+    return {'reference_sha256': reference['source_artifact_sha256']}
+
+
+def _verify_qsim_28q_ghz_sample(body, summary, artifact):
+    expected_shots = body.get('shots')
+    if (expected_shots != 4096
+            or not isinstance(summary, dict)
+            or set(summary) != _GPU_SAMPLE_PUBLIC_SUMMARY_KEYS
+            or summary.get('result_schema') != 'qasm-samples/1'
+            or not str(summary.get('engine', '')).startswith('qsim ')
+            or summary.get('input_format') != 'qasm3'
+            or summary.get('operation') != 'sample'
+            or summary.get('shots') != 4096
+            or summary.get('seed') != body.get('seed')
+            or summary.get('qubits') != 28
+            or summary.get('registers') != [{'name': 'c', 'size': 28, 'offset': 0}]):
+        raise ValueError('GPU 28q sample summary metadata mismatch')
+
+    def _check_header(filename, shape, dtype):
+        if filename != 'classical_memory.npy' or shape != (4096, 28) or dtype != np.dtype('uint8'):
+            raise ValueError('Invalid GPU 28q classical_memory header')
+
+    arrays = _load_bounded_gpu_npz(artifact, {'classical_memory.npy'}, _check_header)
+    if set(arrays) != {'classical_memory'}:
+        raise ValueError('Unexpected GPU 28q sample NPZ fields')
+    memory = arrays['classical_memory']
+    if (memory.shape != (4096, 28) or memory.dtype != np.dtype('uint8')
+            or not np.all((memory == 0) | (memory == 1))):
+        raise ValueError('Invalid GPU 28q classical_memory array')
+    all_zero = np.all(memory == 0, axis=1)
+    all_one = np.all(memory == 1, axis=1)
+    if not np.all(all_zero | all_one):
+        raise ValueError('GPU 28q GHZ sample support mismatch')
+    zeros = int(np.sum(all_zero))
+    ones = int(np.sum(all_one))
+    p_ones = ones / 4096.0
+    radius = math.sqrt(math.log(2.0 / 0.01) / (2.0 * 4096))
+    if (p_ones - radius) < 0.45 or (p_ones + radius) > 0.55:
+        raise ValueError('GPU 28q GHZ sample Hoeffding CI mismatch')
+    expected_counts = {}
+    if zeros:
+        expected_counts['0' * 28] = zeros
+    if ones:
+        expected_counts['1' * 28] = ones
+    if (summary.get('counts') != expected_counts
+            or summary.get('counts_truncated') is not False
+            or summary.get('preview') != memory[:20].tolist()
+            or summary.get('preview_truncated') is not True):
+        raise ValueError('GPU 28q GHZ sample summary mismatch')
+    return {
+        'shots': 4096,
+        'zeros': zeros,
+        'ones': ones,
+        'p_ones': p_ones,
+        'hoeffding_radius_99': radius,
+    }
+
+
+def _verify_qsim_30q_control(body, summary, artifact):
+    probabilities = _load_gpu_prob_artifact(body, summary, artifact, width=30)
+    target = '1001' + '0' * 26
+    if target not in body['bitstrings']:
+        raise ValueError('GPU 30q control bitstring missing')
+    target_idx = body['bitstrings'].index(target)
+    if probabilities[target_idx] <= 0.99999:
+        raise ValueError('GPU 30q control target probability mismatch')
+    for idx, prob in enumerate(probabilities):
+        if idx != target_idx and prob >= 1e-5:
+            raise ValueError('GPU 30q control off-target probability mismatch')
+    return {'target_bitstring': target, 'target_probability': float(probabilities[target_idx])}
 
 
 def verify_physics_result(body, summary, artifact, *, name, related):
@@ -276,12 +454,26 @@ def verify_physics_result(body, summary, artifact, *, name, related):
 def verify_result(body, summary, artifact, *, name=None, related=None):
     if body['engine'] in ('lindblad','scqubits','josim'):
         return verify_physics_result(body,summary,artifact,name=name,related=related or {})
-    if (name in release.GPU_CASES
-            or (name is None and body.get('engine') == 'qsim' and body.get('input_format') == 'qasm3'
-                and body.get('operation') == 'basis_probabilities'
-                and isinstance(body.get('bitstrings'), list) and body['bitstrings']
-                and len(body['bitstrings'][0]) == 26)):
-        return _verify_qsim_gpu_reference(body, summary, artifact, name=name or 'qsim_qasm3_26q_gpu_probability')
+    if name == 'qsim_qasm3_26q_gpu_probability':
+        return _verify_qsim_gpu_reference(body, summary, artifact, name=name)
+    if name == 'qsim_qasm3_28q_gpu_probability':
+        return _verify_qsim_28q_gpu_reference(body, summary, artifact)
+    if name == 'qsim_qasm3_28q_gpu_sample':
+        return _verify_qsim_28q_ghz_sample(body, summary, artifact)
+    if name == 'qsim_qasm3_30q_gpu_probability':
+        return _verify_qsim_30q_control(body, summary, artifact)
+    if name is None and body.get('engine') == 'qsim' and body.get('input_format') == 'qasm3':
+        if (body.get('operation') == 'basis_probabilities'
+                and isinstance(body.get('bitstrings'), list) and body['bitstrings']):
+            width = len(body['bitstrings'][0])
+            if width == 26:
+                return _verify_qsim_gpu_reference(body, summary, artifact, name='qsim_qasm3_26q_gpu_probability')
+            if width == 28:
+                return _verify_qsim_28q_gpu_reference(body, summary, artifact)
+            if width == 30:
+                return _verify_qsim_30q_control(body, summary, artifact)
+        if body.get('operation') == 'sample' and body.get('shots') == 4096:
+            return _verify_qsim_28q_ghz_sample(body, summary, artifact)
     if not summary.get('engine', '').startswith(body['engine'] + ' ') or summary.get('operation') != body['operation']:
         raise ValueError('Engine or operation mismatch')
     with zipfile.ZipFile(io.BytesIO(artifact)) as archive:
@@ -312,11 +504,15 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 class Acceptance:
-    def __init__(self, config, sha):
+    def __init__(self, config, sha, *, include_28q=None, include_30q=None):
         release.validate_config(config)
         if not re.fullmatch(r'[0-9a-f]{40}', sha):
             raise ValueError('Full release SHA required')
         self.config, self.sha = config, sha
+        self.include_28q = (os.environ.get('WQS_INCLUDE_28Q', '1') == '1') if include_28q is None else bool(include_28q)
+        self.include_30q = (os.environ.get('WQS_INCLUDE_30Q', '0') == '1') if include_30q is None else bool(include_30q)
+        if self.include_30q and not self.include_28q:
+            raise ValueError('28q GPU tier must be enabled when 30q is enabled')
         self.options = config['acceptance']
         self.token = release.acceptance_token(config)
         self.http = urllib.request.build_opener(NoRedirect)
@@ -324,6 +520,7 @@ class Acceptance:
         self.worker_image = None
         self.cuda_worker_image = None
         self.cuda_native_sha = None
+        self.gpu_30q_infra_kind = None
         self.receipt_path = Path(config['state_dir']) / ('acceptance-' + sha + '.json')
 
     def kube(self, *args, timeout=30):
@@ -355,6 +552,10 @@ class Acceptance:
             args += ['--cuda-worker-image', self.cuda_worker_image]
         if self.cuda_native_sha is not None:
             args += ['--cuda-native-sha', self.cuda_native_sha]
+        if self.include_28q:
+            args.append('--include-28q')
+        if self.include_30q:
+            args.append('--include-30q')
         if native:
             args.append('--native')
         while True:
@@ -363,7 +564,11 @@ class Acceptance:
                 return result
             time.sleep(2)
 
-    def roles(self, expected, *, cuda_native_sha=None):
+    def roles(self, expected, *, cuda_native_sha=None, include_28q=None, include_30q=None):
+        want_28q = self.include_28q if include_28q is None else bool(include_28q)
+        want_30q = self.include_30q if include_30q is None else bool(include_30q)
+        if want_30q and not want_28q:
+            raise ValueError('28q GPU tier must be enabled when 30q is enabled')
         native_sha = cuda_native_sha if cuda_native_sha is not None else self.cuda_native_sha
         cuda_image = expected.get(release.CUDA_TARGET)
         if (not isinstance(cuda_image, str) or not re.fullmatch(r'.+@sha256:[a-f0-9]{64}', cuda_image)
@@ -389,9 +594,20 @@ class Acceptance:
                     raise ValueError('Physics matrix not staged')
                 if environment.get('QSIM_GPU_ROUTING_ENABLED') != '1':
                     raise ValueError('GPU routing not enabled on API')
-                if (environment.get('QSIM_GPU_28Q_ENABLED', '0') == '1'
-                        or environment.get('QSIM_GPU_30Q_ENABLED', '0') == '1'):
-                    raise ValueError('Increment 2 GPU tiers must remain disabled on Increment 1 API')
+                if want_28q:
+                    if environment.get('QSIM_GPU_28Q_ENABLED') != '1':
+                        raise ValueError('28q GPU tier not enabled on API')
+                elif environment.get('QSIM_GPU_28Q_ENABLED', '0') == '1':
+                    raise ValueError('28q GPU tier must remain disabled on API')
+                if want_30q:
+                    if environment.get('QSIM_GPU_30Q_ENABLED') != '1':
+                        raise ValueError('30q GPU tier not enabled on API')
+                    raw_30q_infra = (environment.get('QSIM_GPU_30Q_INFRA') or '').strip()
+                    if not _TIER_30Q_INFRA_RE.fullmatch(raw_30q_infra):
+                        raise ValueError('30q GPU infra not configured on API')
+                    self.gpu_30q_infra_kind = 'k8s' if raw_30q_infra.startswith('k8s') else 'cloud'
+                elif environment.get('QSIM_GPU_30Q_ENABLED', '0') == '1':
+                    raise ValueError('30q GPU tier must remain disabled by default on API')
             if (spec.get('replicas') != 1 or status.get('observedGeneration', 0) < deployment['metadata']['generation']
                     or any(status.get(k) != 1 for k in ('replicas', 'readyReplicas', 'updatedReplicas', 'availableReplicas'))
                     or containers[mapping['container']]['image'] != image):
@@ -419,6 +635,34 @@ class Acceptance:
             release.write_record(self.receipt_path, {'schema':4,'sha':self.sha,'status':'failed','job_ids':self.jobs})
             raise
 
+    def _verify_capabilities_and_disabled_30q(self):
+        expected_max = 30 if self.include_30q else (28 if self.include_28q else 26)
+        caps = json.loads(self.request('/api/capabilities'))
+        max_qubits = caps.get('engines', {}).get('qsim', {}).get('max_qubits')
+        if type(max_qubits) is not int or max_qubits != expected_max:
+            raise ValueError('Capabilities max_qubits mismatch')
+        disabled_30q_verified = False
+        if not self.include_30q:
+            probe_30q = {
+                'engine': 'qsim',
+                'input_format': 'qasm3',
+                'operation': 'basis_probabilities',
+                'circuit': 'OPENQASM 3.0; include "stdgates.inc"; qubit[30] q; x q[0];',
+                'bit_order': 'big',
+                'bitstrings': ['0' * 30],
+            }
+            try:
+                self.request('/api/jobs', probe_30q)
+            except urllib.error.HTTPError as error:
+                code = error.code
+                error.close()
+                if code != 422:
+                    raise ValueError('Disabled 30q probe did not return HTTP 422') from None
+                disabled_30q_verified = True
+            else:
+                raise ValueError('Disabled 30q probe was unexpectedly accepted')
+        return max_qubits, disabled_30q_verified
+
     def _execute(self):
         ledger = json.loads((Path(self.config['state_dir']) / 'deployment.json').read_text())
         if ledger['sha'] != self.sha or ledger['status'] != 'deploying':
@@ -439,9 +683,11 @@ class Acceptance:
             raise ValueError('API readiness failed')
         if json.loads(self.request(self.options['admin_health_url'], external=True)).get('status') != 'ok':
             raise ValueError('Admin health failed')
+        capabilities_max_qubits, disabled_30q_verified = self._verify_capabilities_and_disabled_30q()
         before = self.probe()
         nonce = uuid.uuid4().hex
-        pending = cases()
+        active_cases = cases(include_gpu=True, include_28q=self.include_28q, include_30q=self.include_30q)
+        pending = dict(active_cases)
         related = {};digests = {};timings = {}
         while pending:
             for name in list(pending):
@@ -466,7 +712,11 @@ class Acceptance:
                 job=self.jobs[name]
                 state=json.loads(self.request('/api/jobs/'+job))
                 if state.get('id')!=job:raise ValueError('Job identity mismatch')
-                _verify_public_redaction(state, is_gpu=(name in release.GPU_CASES))
+                _verify_public_redaction(
+                    state,
+                    is_gpu=(name in release.ALL_GPU_CASES),
+                    operation=body['operation'],
+                )
                 if state['status'] in ('FAILED','CANCELLED'):raise ValueError('Smoke job failed')
                 if state['status']=='SUCCEEDED':
                     if name=='lindblad_mc_repeat' and 'lindblad_evolve_mc' not in related:continue
@@ -487,23 +737,34 @@ class Acceptance:
             raise ValueError('No controller/native progress')
         self.roles(images, cuda_native_sha=self.cuda_native_sha)
         records=after.get('jobs',{})
-        if set(records)!=set(cases()):raise ValueError('Missing named native evidence')
+        if set(records)!=set(active_cases):raise ValueError('Missing named native evidence')
         for name,record in records.items():
             if record.get('owner')!=self.config['smoke_owner'] or record.get('result_sha256')!=digests[name]:
                 raise ValueError('Native/HTTP result owner or digest mismatch')
             record['mathematics_verified']=True
-        gpu_cells = sorted(name for name in cases() if name in release.GPU_CASES)
+        gpu_cells = sorted(name for name in active_cases if name in release.ALL_GPU_CASES)
         result={'schema':4,'matrix':'cpu-physics-gpu-v1','gpu_cells':gpu_cells,'sha':self.sha,
                 'worker_image':self.worker_image,'cuda_worker_image':self.cuda_worker_image,
                 'cuda_native_sha':self.cuda_native_sha,'roles_healthy':sorted(release.ROLES),
                 'controller_progress':True,'public_redaction_verified':True,
-                'cases':{name:True for name in cases()},'jobs':records,
+                'capabilities_max_qubits':capabilities_max_qubits,
+                'disabled_30q_verified':disabled_30q_verified,
+                'cases':{name:True for name in active_cases},'jobs':records,
                 'api_timings':{
                     'method':'POST through polled terminal state and verified NPZ',
                     'cases':timings,
                 }}
+        if self.include_30q:
+            rec_30q_kind = records['qsim_qasm3_30q_gpu_probability'].get('infra_kind')
+            if rec_30q_kind not in ('k8s', 'cloud'):
+                raise ValueError('30q GPU probe record missing infra_kind')
+            if self.gpu_30q_infra_kind is not None and rec_30q_kind != self.gpu_30q_infra_kind:
+                raise ValueError('30q GPU infra kind mismatch between deployment and probe')
+            result['gpu_30q_infra_kind'] = self.gpu_30q_infra_kind or rec_30q_kind
         release.verify_acceptance(
             result, self.sha,
+            include_28q=self.include_28q,
+            include_30q=self.include_30q,
             worker_image=self.worker_image,
             cuda_worker_image=self.cuda_worker_image,
             cuda_native_sha=self.cuda_native_sha,
@@ -516,10 +777,17 @@ class Acceptance:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', required=True)
+    parser.add_argument('--include-28q', action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument('--include-30q', action='store_true', default=None)
     args = parser.parse_args()
     os.umask(0o077)
     try:
-        hook = Acceptance(json.loads(Path(args.config).read_text()), os.environ['WQS_RELEASE_SHA'])
+        hook = Acceptance(
+            json.loads(Path(args.config).read_text()),
+            os.environ['WQS_RELEASE_SHA'],
+            include_28q=args.include_28q,
+            include_30q=args.include_30q,
+        )
         print(json.dumps(hook.execute()))
     except Exception:
         # Neither API errors, circuit payloads, token paths nor kubectl stderr
