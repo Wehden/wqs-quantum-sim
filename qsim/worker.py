@@ -436,7 +436,7 @@ def simulate_qsim_gpu(request, output, execution_context, *, cuda_driver_factory
             raise _GpuCircuitError("policy_mismatch") from None
 
         operation = adm["operation"]
-        if operation != "basis_probabilities" or operation not in exe["max_fused_gate_size"]:
+        if operation not in ("basis_probabilities", "sample") or operation not in exe["max_fused_gate_size"]:
             raise _GpuCircuitError("unsupported_feature")
 
         cuda_state = _cuda_preflight(exe["min_free_vram_mib"], driver_factory=cuda_driver_factory)
@@ -450,7 +450,19 @@ def simulate_qsim_gpu(request, output, execution_context, *, cuda_driver_factory
         import cirq
         import numpy as np
         import qsimcirq
-        from qsim.qasm_adapter import prepare
+        from qsim.qasm_adapter import final_memory, prepare
+
+        seed = None
+        native_seed = None
+        if operation == "sample":
+            seed = request.get("seed", 42)
+            if type(seed) is not int or not (0 <= seed <= 2**63 - 1):
+                raise _GpuCircuitError("invalid_circuit")
+            native_seed = (
+                seed
+                if seed < 2**32
+                else np.random.RandomState([seed & 0xFFFFFFFF, seed >> 32])
+            )
 
         qsim_options = qsimcirq.QSimOptions(
             cpu_threads=iso["native_threads"],
@@ -459,11 +471,12 @@ def simulate_qsim_gpu(request, output, execution_context, *, cuda_driver_factory
             max_fused_gate_size=exe["max_fused_gate_size"][operation],
         )
         try:
-            simulator = (
-                qsimcirq.QSimSimulator(qsim_options=qsim_options)
-                if simulator_factory is None
-                else simulator_factory(qsimcirq, qsim_options)
-            )
+            if simulator_factory is not None:
+                simulator = simulator_factory(qsimcirq, qsim_options)
+            elif operation == "sample":
+                simulator = qsimcirq.QSimSimulator(seed=native_seed, qsim_options=qsim_options)
+            else:
+                simulator = qsimcirq.QSimSimulator(qsim_options=qsim_options)
         except (ImportError, ValueError, RuntimeError, AttributeError):
             raise _GpuCircuitError("native_module_mismatch") from None
 
@@ -484,7 +497,14 @@ def simulate_qsim_gpu(request, output, execution_context, *, cuda_driver_factory
         partial_telemetry["native_sha256"] = actual_sha
 
         try:
-            circuit, metadata = prepare(request)
+            if exe["max_qubits"] == 26 and exe["max_circuit_chars"] == 65536:
+                circuit, metadata = prepare(request)
+            else:
+                circuit, metadata = prepare(
+                    request,
+                    max_qubits=exe["max_qubits"],
+                    max_circuit_chars=exe["max_circuit_chars"],
+                )
         except ValueError as err:
             prefix = str(err).partition(":")[0]
             if prefix in ("invalid_circuit", "invalid_binding", "unsupported_feature", "resource_limit"):
@@ -501,68 +521,124 @@ def simulate_qsim_gpu(request, output, execution_context, *, cuda_driver_factory
         if valid_ctx["tier_id"] == "qsim-gpu-26q-v1" and metadata.get("custom_gates"):
             raise _GpuCircuitError("circuit_mismatch")
 
-        bitstrings = request.get("bitstrings")
-        if (
-            not isinstance(bitstrings, list)
-            or not 1 <= len(bitstrings) <= 256
-            or any(not isinstance(bits, str) or len(bits) != len(qubits) or set(bits) - {"0", "1"} for bits in bitstrings)
-        ):
-            raise _GpuCircuitError("invalid_circuit")
-        order = request.get("bit_order", "big")
-        if order not in ("big", "little"):
-            raise _GpuCircuitError("invalid_circuit")
+        if operation == "basis_probabilities":
+            bitstrings = request.get("bitstrings")
+            if (
+                not isinstance(bitstrings, list)
+                or not 1 <= len(bitstrings) <= 256
+                or any(not isinstance(bits, str) or len(bits) != len(qubits) or set(bits) - {"0", "1"} for bits in bitstrings)
+            ):
+                raise _GpuCircuitError("invalid_circuit")
+            order = request.get("bit_order", "big")
+            if order not in ("big", "little"):
+                raise _GpuCircuitError("invalid_circuit")
 
-        circuit += cirq.Circuit(cirq.I(q) for q in qubits)
-        indices = [int(bits if order == "big" else bits[::-1], 2) for bits in bitstrings]
-        compiled = time.monotonic()
+            circuit += cirq.Circuit(cirq.I(q) for q in qubits)
+            indices = [int(bits if order == "big" else bits[::-1], 2) for bits in bitstrings]
+            compiled = time.monotonic()
 
-        try:
-            amplitudes = simulator.compute_amplitudes(circuit, indices, qubit_order=qubits)
-        except MemoryError:
-            raise _GpuCircuitError("resource_limit") from None
-        except Exception:
-            raise _GpuCircuitError("cuda_runtime_error") from None
+            try:
+                amplitudes = simulator.compute_amplitudes(circuit, indices, qubit_order=qubits)
+            except MemoryError:
+                raise _GpuCircuitError("resource_limit") from None
+            except Exception:
+                raise _GpuCircuitError("cuda_runtime_error") from None
 
-        vram_free_after_mib = _cuda_postflight_sync(cuda_state)
-        executed = time.monotonic()
+            vram_free_after_mib = _cuda_postflight_sync(cuda_state)
+            executed = time.monotonic()
 
-        probabilities = np.asarray(np.abs(np.asarray(amplitudes, dtype=np.complex128)) ** 2, dtype=np.float64)
-        if (
-            probabilities.shape != (len(bitstrings),)
-            or probabilities.dtype != np.dtype("float64")
-            or not np.all(np.isfinite(probabilities))
-            or np.any(probabilities < 0.0)
-            or np.any(probabilities > 1.001)
-        ):
-            raise _GpuCircuitError("cuda_runtime_error")
+            probabilities = np.asarray(np.abs(np.asarray(amplitudes, dtype=np.complex128)) ** 2, dtype=np.float64)
+            if (
+                probabilities.shape != (len(bitstrings),)
+                or probabilities.dtype != np.dtype("float64")
+                or not np.all(np.isfinite(probabilities))
+                or np.any(probabilities < 0.0)
+                or np.any(probabilities > 1.001)
+            ):
+                raise _GpuCircuitError("cuda_runtime_error")
 
-        buffer = io.BytesIO()
-        np.savez_compressed(
-            buffer,
-            bitstrings=np.asarray(bitstrings, dtype=f"U{len(qubits)}"),
-            probabilities=probabilities,
-        )
-        raw_npz = buffer.getvalue()
-        if len(raw_npz) > 9 * 1024 * 1024:
-            raise _GpuCircuitError("resource_limit")
+            buffer = io.BytesIO()
+            np.savez_compressed(
+                buffer,
+                bitstrings=np.asarray(bitstrings, dtype=f"U{len(qubits)}"),
+                probabilities=probabilities,
+            )
+            raw_npz = buffer.getvalue()
+            if len(raw_npz) > 9 * 1024 * 1024:
+                raise _GpuCircuitError("resource_limit")
 
-        compile_seconds = round(max(0.0, compiled - started), 6)
-        execution_seconds = round(max(0.0, executed - compiled), 6)
-        elapsed_seconds = round(max(0.0, time.monotonic() - started), 6)
-        summary = {
-            "engine": "qsim " + metadata["engine_version"],
-            "importer": "cirq " + metadata["importer_version"],
-            "input_format": request["input_format"],
-            "operation": "basis_probabilities",
-            "qubits": len(qubits),
-            "bitstrings": bitstrings,
-            "bit_order": order,
-            "probabilities": probabilities.tolist(),
-            "precision": "single",
-            "compile_seconds": compile_seconds,
-            "execution_seconds": execution_seconds,
-            "elapsed_seconds": elapsed_seconds,
-        }
+            compile_seconds = round(max(0.0, compiled - started), 6)
+            execution_seconds = round(max(0.0, executed - compiled), 6)
+            elapsed_seconds = round(max(0.0, time.monotonic() - started), 6)
+            summary = {
+                "engine": "qsim " + metadata["engine_version"],
+                "importer": "cirq " + metadata["importer_version"],
+                "input_format": request["input_format"],
+                "operation": "basis_probabilities",
+                "qubits": len(qubits),
+                "bitstrings": bitstrings,
+                "bit_order": order,
+                "probabilities": probabilities.tolist(),
+                "precision": "single",
+                "compile_seconds": compile_seconds,
+                "execution_seconds": execution_seconds,
+                "elapsed_seconds": elapsed_seconds,
+            }
+        else:
+            shots = request.get("shots")
+            if type(shots) is not int or exe["max_shots"] is None or not (1 <= shots <= exe["max_shots"]):
+                raise _GpuCircuitError("resource_limit")
+            classical_bits = metadata.get("classical_bits")
+            if type(classical_bits) is not int or classical_bits < 1 or classical_bits * shots > 1_000_000:
+                raise _GpuCircuitError("resource_limit")
+
+            compiled = time.monotonic()
+            try:
+                native_result = simulator.run(circuit, repetitions=shots)
+            except MemoryError:
+                raise _GpuCircuitError("resource_limit") from None
+            except Exception:
+                raise _GpuCircuitError("cuda_runtime_error") from None
+
+            vram_free_after_mib = _cuda_postflight_sync(cuda_state)
+            executed = time.monotonic()
+
+            try:
+                memory = final_memory(native_result, metadata, shots)
+            except ValueError:
+                raise _GpuCircuitError("cuda_runtime_error") from None
+            if (
+                memory.dtype != np.uint8
+                or memory.shape != (shots, classical_bits)
+                or not np.all((memory == 0) | (memory == 1))
+            ):
+                raise _GpuCircuitError("cuda_runtime_error")
+
+            counts = collections.Counter("".join(map(str, row)) for row in memory)
+            buffer = io.BytesIO()
+            np.savez_compressed(buffer, classical_memory=memory)
+            raw_npz = buffer.getvalue()
+            if len(raw_npz) > 9 * 1024 * 1024:
+                raise _GpuCircuitError("resource_limit")
+
+            compile_seconds = round(max(0.0, compiled - started), 6)
+            execution_seconds = round(max(0.0, executed - compiled), 6)
+            elapsed_seconds = round(max(0.0, time.monotonic() - started), 6)
+            summary = {
+                "result_schema": "qasm-samples/1",
+                "engine": "qsim " + metadata["engine_version"],
+                "importer": "cirq " + metadata["importer_version"],
+                "input_format": request["input_format"],
+                "operation": "sample",
+                "shots": shots,
+                "seed": seed,
+                "qubits": len(qubits),
+                "registers": metadata["registers"],
+                **qasm_sample_preview(memory, counts),
+                "compile_seconds": compile_seconds,
+                "execution_seconds": execution_seconds,
+                "elapsed_seconds": elapsed_seconds,
+            }
         if len(json.dumps(summary, allow_nan=False).encode("utf-8")) > 2 * 1024 * 1024:
             raise _GpuCircuitError("resource_limit")
 

@@ -7,11 +7,15 @@ SUPPORTED_COMBINATIONS = {
 }
 
 
-def _preflight(source, shots):
+def _preflight(source, shots, *, max_qubits=26, max_circuit_chars=65536):
     import math
     from cirq.contrib.qasm_import._lexer import QasmLexer
 
-    if not isinstance(source, str) or len(source) > 65536:
+    if type(max_qubits) is not int or not 1 <= max_qubits <= 30:
+        raise ValueError('resource_limit: qubit limit')
+    if type(max_circuit_chars) is not int or not 1 <= max_circuit_chars <= 131072:
+        raise ValueError('resource_limit: circuit size')
+    if not isinstance(source, str) or len(source) > max_circuit_chars:
         raise ValueError('resource_limit: circuit size')
     lexer = QasmLexer()
     lexer.input(source)
@@ -46,9 +50,9 @@ def _preflight(source, shots):
             quantum += size
         else:
             classical += size
-        if quantum > 26 or classical * shots > 1_000_000:
+        if quantum > max_qubits or classical * shots > 1_000_000:
             raise ValueError('resource_limit: register allocation')
-    if not 1 <= quantum <= 26:
+    if not 1 <= quantum <= max_qubits:
         raise ValueError('resource_limit: declared qubits')
     return quantum, classical
 
@@ -96,7 +100,7 @@ def _check_expansion(circuit, cache=None, depth=0, validate=False):
     return count, height
 
 
-def prepare(request):
+def prepare(request, *, max_qubits=26, max_circuit_chars=65536):
     """Return the native circuit and explicit register metadata, without execution."""
     import importlib.metadata
     import math
@@ -114,7 +118,20 @@ def prepare(request):
             shots = request.get('shots', 1) if operation == 'sample' else 1
             if type(shots) is not int or not 1 <= shots <= 10000:
                 raise ValueError('resource_limit: shots')
-            quantum, classical = _preflight(request['circuit'], shots)
+            if (
+                type(max_qubits) is int
+                and max_qubits == 26
+                and type(max_circuit_chars) is int
+                and max_circuit_chars == 65536
+            ):
+                quantum, classical = _preflight(request['circuit'], shots)
+            else:
+                quantum, classical = _preflight(
+                    request['circuit'],
+                    shots,
+                    max_qubits=max_qubits,
+                    max_circuit_chars=max_circuit_chars,
+                )
             parsed = QasmParser().parse(request['circuit'])
             from cirq.contrib.qasm_import._lexer import QasmLexer
             lexer = QasmLexer()
