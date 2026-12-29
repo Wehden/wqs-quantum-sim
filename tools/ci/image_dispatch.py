@@ -15,7 +15,7 @@ from tools.ci.local_attempt import API, validate_parent, workflow_matches
 REPO = "Wehden/wqs-quantum-sim"
 REPO_ID = 1414855741
 WORKFLOW = ".github/workflows/ci.yml"
-BRANCH = "codex/wqs-image-dispatch-v1"
+BRANCH = "codex/wqs-image-dispatch-v2"
 CONTROLLER = "WQS image assignment"
 IMAGE = "Standpunkt image checks"
 VALIDATOR = "Validate image dispatch"
