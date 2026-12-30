@@ -49,10 +49,36 @@ def test_physics_markers_preserve_existing_platforms_and_upstream_metadata():
     assert str(base['numpy'].specifier) == '==2.5.5' and base['numpy'].marker is None
     assert not set(PHYSICS_PINS) & set(base)
     lock = tomllib.loads(Path('uv.lock').read_text())
+    incoming_scqubits = [
+        dep
+        for package in lock['package']
+        for group in (
+            [package.get('dependencies', [])]
+            + list(package.get('optional-dependencies', {}).values())
+            + list(package.get('dev-dependencies', {}).values())
+        )
+        for dep in group
+        if dep['name'] == 'scqubits'
+    ]
+    assert incoming_scqubits
+    for dep in incoming_scqubits:
+        assert 'marker' in dep
+        marker = Marker(dep['marker'])
+        assert marker.evaluate({'sys_platform': 'linux'})
+        for other in ('darwin', 'win32', 'emscripten', 'freebsd'):
+            assert not marker.evaluate({'sys_platform': other})
+    qsim_pkg = next(package for package in lock['package'] if package['name'] == 'qsim')
+    qsim_worker = {dep['name']: dep for dep in qsim_pkg['optional-dependencies']['worker']}
+    for package in PHYSICS_PINS:
+        marker = Marker(qsim_worker[package]['marker'])
+        assert marker.evaluate({'sys_platform': 'linux'})
+        assert not marker.evaluate({'sys_platform': 'darwin'})
     scqubits = next(package for package in lock['package'] if package['name'] == 'scqubits')
+    assert any(dep['name'] == 'scipy' for dep in scqubits['dependencies'])
     assert all(Marker(dep['marker']).evaluate({'sys_platform': 'linux'})
                and not Marker(dep['marker']).evaluate({'sys_platform': 'darwin'})
-               for dep in scqubits['dependencies'])
+               for dep in scqubits['dependencies'] if 'marker' in dep)
+    assert [p['version'] for p in lock['package'] if p['name'] == 'scipy'] == [PHYSICS_PINS['scipy']]
     assert 'override-dependencies' not in manifest['tool']['uv']
     if sys.platform == 'linux':
         # Verify installed upstream metadata retains its incompatible Darwin bound.
